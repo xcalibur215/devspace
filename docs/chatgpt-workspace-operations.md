@@ -13,7 +13,7 @@ Set `DEVSPACE_TOOL_MODE=hybrid` when a connector must support both older ChatGPT
 - processes: `write_stdin`, `read_process_output`, `stop_process`
 - orchestration: `invoke_supervisor`
 
-`apply_patch` supports atomic add, update, move, and delete operations. `exec_command` supports a workspace-relative working directory, explicit environment variables, a hard timeout, bounded output, PTY sessions, real exit codes, and follow-up process calls.
+`apply_patch` supports atomic add, update, move, and delete operations. `exec_command` supports a workspace-relative working directory, explicit environment variables, a hard timeout, bounded output, PTY sessions, real exit codes, separate stdout/stderr for non-PTY commands, and follow-up process calls. PTY output is reported as stdout because terminal streams are inherently combined.
 
 ## Hermes supervisor fallback
 

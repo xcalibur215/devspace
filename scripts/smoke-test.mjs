@@ -174,6 +174,8 @@ try {
   });
   assert.equal(failed.structuredContent.exitCode, 17);
   assert.match(failed.structuredContent.result, /expected-error/);
+  assert.match(failed.structuredContent.stderr, /expected-error/);
+  assert.equal(failed.structuredContent.stdout, "");
   pass("non-zero exit handling");
 
   const longOutput = await client.callTool({

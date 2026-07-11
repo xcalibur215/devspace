@@ -39,6 +39,8 @@ export interface WriteStdinInput {
 export interface ProcessSnapshot {
   sessionId?: number;
   output: string;
+  stdout: string;
+  stderr: string;
   outputTruncated: boolean;
   running: boolean;
   exitCode?: number;
@@ -61,6 +63,8 @@ interface ProcessSession {
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
+  stdoutBuffer: HeadTailBuffer;
+  stderrBuffer: HeadTailBuffer;
   running: boolean;
   exitCode?: number;
   signal?: string;
@@ -340,6 +344,8 @@ export class ProcessSessionManager {
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
+      stdoutBuffer: new HeadTailBuffer(this.maxBufferCharacters),
+      stderrBuffer: new HeadTailBuffer(this.maxBufferCharacters),
       running: true,
       timedOut: false,
       exitPromise,
@@ -368,9 +374,9 @@ export class ProcessSessionManager {
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
       resize: input.tty ? () => undefined : undefined,
     };
-    child.stdout.on("data", (data: Buffer) => this.append(session, data.toString("utf8")));
-    child.stderr.on("data", (data: Buffer) => this.append(session, data.toString("utf8")));
-    child.on("error", (error) => this.append(session, `${error.message}\n`));
+    child.stdout.on("data", (data: Buffer) => this.append(session, data.toString("utf8"), "stdout"));
+    child.stderr.on("data", (data: Buffer) => this.append(session, data.toString("utf8"), "stderr"));
+    child.on("error", (error) => this.append(session, `${error.message}\n`, "stderr"));
     child.on("close", (code, signal) => this.finish(session, code ?? undefined, signal ?? undefined));
   }
 
@@ -405,7 +411,7 @@ export class ProcessSessionManager {
       kill: (signal) => pty.kill(signal),
       resize: (columns, rows) => pty.resize(columns, rows),
     };
-    pty.onData((data) => this.append(session, data));
+    pty.onData((data) => this.append(session, data, "stdout"));
     pty.onExit(({ exitCode, signal }) => {
       this.finish(session, exitCode, signal === 0 ? undefined : String(signal));
     });
@@ -442,19 +448,25 @@ export class ProcessSessionManager {
     session.timeoutTimer.unref();
   }
 
-  private append(session: ProcessSession, output: string): void {
+  private append(session: ProcessSession, output: string, channel: "stdout" | "stderr"): void {
     session.buffer.append(output);
+    if (channel === "stdout") session.stdoutBuffer.append(output);
+    else session.stderrBuffer.append(output);
   }
 
   private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {
     const limit = boundedInteger(maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
     const maxCharacters = Math.max(256, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
+    const stdout = session.stdoutBuffer.drain(maxCharacters);
+    const stderr = session.stderrBuffer.drain(maxCharacters);
 
     return {
       sessionId: session.running ? session.id : undefined,
       output: buffered.output,
-      outputTruncated: buffered.truncated,
+      stdout: stdout.output,
+      stderr: stderr.output,
+      outputTruncated: buffered.truncated || stdout.truncated || stderr.truncated,
       running: session.running,
       exitCode: session.exitCode,
       signal: session.signal,

@@ -502,6 +502,8 @@ function processOutputSchema(): z.ZodRawShape {
     wallTimeMs: z.number().nonnegative(),
     outputTruncated: z.boolean(),
     timedOut: z.boolean(),
+    stdout: z.string(),
+    stderr: z.string(),
   });
 }
 
@@ -533,6 +535,8 @@ function processToolResponse(
       wallTimeMs: snapshot.wallTimeMs,
       outputTruncated: snapshot.outputTruncated,
       timedOut: snapshot.timedOut,
+      stdout: snapshot.stdout,
+      stderr: snapshot.stderr,
     },
   };
 }

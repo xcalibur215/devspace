@@ -46,6 +46,8 @@ const foreground = await manager.start({
 assert.equal(foreground.running, false);
 assert.equal(foreground.exitCode, 0);
 assert.match(foreground.output, /foreground/);
+assert.match(foreground.stdout, /foreground/);
+assert.equal(foreground.stderr, "");
 assert.equal(foreground.sessionId, undefined);
 
 const environment = await manager.start({
@@ -68,6 +70,17 @@ const explicitEnvironment = await manager.start({
   yieldTimeMs: 2_000,
 });
 assert.match(explicitEnvironment.output, /explicit-value/);
+
+const separated = await manager.start({
+  workspaceId: "workspace-a",
+  cwd: process.cwd(),
+  command: `${node} -e "process.stdout.write('out'); process.stderr.write('err')"`,
+  yieldTimeMs: 2_000,
+});
+assert.equal(separated.stdout, "out");
+assert.equal(separated.stderr, "err");
+assert.match(separated.output, /out/);
+assert.match(separated.output, /err/);
 
 const timed = await manager.start({
   workspaceId: "workspace-a",
