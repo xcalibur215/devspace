@@ -182,6 +182,7 @@ devspace doctor
 - [Configuration Reference](https://github.com/Waishnav/devspace/blob/main/docs/configuration.md)
 - [Security Model](https://github.com/Waishnav/devspace/blob/main/docs/security.md)
 - [Troubleshooting Gotchas](https://github.com/Waishnav/devspace/blob/main/docs/gotchas.md)
+- [ChatGPT Workspace Operations](docs/chatgpt-workspace-operations.md)
 
 ## Philosophy
 

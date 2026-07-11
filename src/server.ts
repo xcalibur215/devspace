@@ -37,6 +37,7 @@ import {
 } from "./pi-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import { ProcessSessionManager, type ProcessSnapshot } from "./process-sessions.js";
+import { invokeSupervisor } from "./supervisor.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { formatPathForPrompt } from "./skills.js";
 import { createWorkspaceStore } from "./workspace-store.js";
@@ -177,6 +178,10 @@ function serverInstructions(config: ServerConfig): string {
 
   if (config.toolMode === "codex") {
     return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, and write_stdin to poll or interact with running processes. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${showChangesInstruction}`;
+  }
+
+  if (config.toolMode === "hybrid") {
+    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Both compatibility tools (${toolNames.write}, ${toolNames.edit}, ${toolNames.shell}) and Codex-style tools (apply_patch, exec_command, write_stdin, read_process_output, stop_process) are available. Prefer apply_patch or ${toolNames.edit} for targeted file changes and exec_command for commands that need environment variables, timeouts, or process sessions. Use invoke_supervisor only for explicit supervisor requests, approval-gated orchestration, or work direct tools cannot perform. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${showChangesInstruction}`;
   }
 
   const inspection = config.toolMode !== "full"
@@ -495,11 +500,12 @@ function processOutputSchema(): z.ZodRawShape {
     signal: z.string().optional(),
     wallTimeMs: z.number().nonnegative(),
     outputTruncated: z.boolean(),
+    timedOut: z.boolean(),
   });
 }
 
 function processToolResponse(
-  tool: "exec_command" | "write_stdin",
+  tool: "exec_command" | "write_stdin" | "read_process_output" | "stop_process",
   workspaceId: string,
   snapshot: ProcessSnapshot,
   summary: Record<string, unknown>,
@@ -525,6 +531,7 @@ function processToolResponse(
       signal: snapshot.signal,
       wallTimeMs: snapshot.wallTimeMs,
       outputTruncated: snapshot.outputTruncated,
+      timedOut: snapshot.timedOut,
     },
   };
 }
@@ -569,12 +576,23 @@ function registerCodexProcessTools(
           .max(100_000)
           .optional()
           .describe("Approximate output token budget. Defaults to 10000."),
+        environment: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe("Environment variables to add or override for this command."),
+        timeoutMs: z
+          .number()
+          .int()
+          .min(1)
+          .max(300_000)
+          .optional()
+          .describe("Optional hard timeout in milliseconds. Timed-out commands are terminated and reported."),
       },
       outputSchema: processOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens }) => {
+    async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens, environment, timeoutMs }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
@@ -588,6 +606,8 @@ function registerCodexProcessTools(
         rows,
         yieldTimeMs,
         maxOutputTokens,
+        environment,
+        timeoutMs,
       });
 
       logToolCall(config, {
@@ -669,6 +689,55 @@ function registerCodexProcessTools(
         exitCode: snapshot.exitCode,
         wallTimeMs: snapshot.wallTimeMs,
       });
+    },
+  );
+
+  registerAppTool(
+    server,
+    "read_process_output",
+    {
+      title: "Read process output",
+      description: "Read available output from a running process returned by exec_command without writing input.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier used to start the process."),
+        sessionId: z.number().int().positive().describe("Process session identifier returned by exec_command."),
+        yieldTimeMs: z.number().int().min(0).max(110_000).optional(),
+        maxOutputTokens: z.number().int().positive().max(100_000).optional(),
+      },
+      outputSchema: processOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workspaceId, sessionId, yieldTimeMs, maxOutputTokens }) => {
+      workspaces.getWorkspace(workspaceId);
+      const snapshot = await processSessions.write({
+        workspaceId,
+        sessionId,
+        yieldTimeMs,
+        maxOutputTokens,
+      });
+      return processToolResponse("read_process_output", workspaceId, snapshot, { sessionId });
+    },
+  );
+
+  registerAppTool(
+    server,
+    "stop_process",
+    {
+      title: "Stop process",
+      description: "Terminate a running process owned by this workspace, escalating to SIGKILL only if it does not exit promptly.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier used to start the process."),
+        sessionId: z.number().int().positive().describe("Process session identifier returned by exec_command."),
+      },
+      outputSchema: processOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ workspaceId, sessionId }) => {
+      workspaces.getWorkspace(workspaceId);
+      const snapshot = await processSessions.stop(workspaceId, sessionId);
+      return processToolResponse("stop_process", workspaceId, snapshot, { sessionId });
     },
   );
 }
@@ -878,6 +947,40 @@ function createMcpServer(
           agents: visibleAgents,
           skillDiagnostics: workspace.skillDiagnostics,
           instruction,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "workspace_info",
+    {
+      title: "Workspace info",
+      description: "Return the root and checkout mode for an existing workspaceId without reopening it.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+      },
+      outputSchema: resultOutputSchema({
+        workspaceId: z.string(),
+        root: z.string(),
+        mode: z.enum(["checkout", "worktree"]),
+        sourceRoot: z.string().optional(),
+      }),
+      ...toolWidgetDescriptorMeta(config, "workspace"),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workspaceId }) => {
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const result = `Workspace ${workspace.id}: ${workspace.root} (${workspace.mode})`;
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          workspaceId: workspace.id,
+          root: workspace.root,
+          mode: workspace.mode,
+          sourceRoot: workspace.sourceRoot,
         },
       };
     },
@@ -1146,7 +1249,7 @@ function createMcpServer(
   );
   }
 
-  if (config.toolMode === "codex") {
+  if (config.toolMode === "codex" || config.toolMode === "hybrid") {
     registerAppTool(
       server,
       "apply_patch",
@@ -1276,7 +1379,7 @@ function createMcpServer(
     );
   }
 
-  if (config.toolMode === "full") {
+  if (config.toolMode === "full" || config.toolMode === "hybrid") {
     registerAppTool(
       server,
       toolNames.grep,
@@ -1579,9 +1682,73 @@ function createMcpServer(
   );
   }
 
-  if (config.toolMode === "codex") {
+  if (config.toolMode === "codex" || config.toolMode === "hybrid") {
     registerCodexProcessTools(server, config, workspaces, processSessions);
   }
+
+  registerAppTool(
+    server,
+    "invoke_supervisor",
+    {
+      title: "Invoke Hermes supervisor",
+      description:
+        "Invoke the configured Hermes supervisor as an explicit fallback or orchestration layer. Ordinary file and command work should use direct DevSpace tools. HERMES_HOME is always passed explicitly, concurrent calls for the same profile are rejected, and recursion is blocked.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        task: z.string().min(1).max(100_000).describe("Complete task for the supervisor."),
+        profile: z.string().optional().describe("Optional profile override. Defaults to the host-specific configured supervisor."),
+        workingDirectory: z.string().optional().describe("Working directory relative to the workspace root."),
+        timeoutMs: z.number().int().min(1_000).max(900_000).optional(),
+        approvalContext: z.string().max(20_000).optional().describe("Optional explicit approval context appended to the task."),
+      },
+      outputSchema: resultOutputSchema({
+        exitCode: z.number().int().optional(),
+        signal: z.string().optional(),
+        timedOut: z.boolean(),
+        outputTruncated: z.boolean(),
+        wallTimeMs: z.number().nonnegative(),
+        profile: z.string(),
+      }),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ workspaceId, task, profile, workingDirectory, timeoutMs, approvalContext }) => {
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
+      const selectedProfile = profile?.trim() || config.supervisorProfile;
+      const profileHome = profile?.trim()
+        ? config.supervisorHome.replace(/[^/]+$/, selectedProfile)
+        : config.supervisorHome;
+      const fullTask = approvalContext
+        ? `${task}\n\nExplicit approval context supplied by the MCP caller:\n${approvalContext}`
+        : task;
+      const invocation = await invokeSupervisor({
+        command: config.supervisorCommand,
+        profile: selectedProfile,
+        profileHome,
+        task: fullTask,
+        cwd,
+        timeoutMs,
+      });
+      const { output, ...publicInvocation } = invocation;
+      const status = invocation.timedOut
+        ? "timed out"
+        : invocation.signal
+          ? `exited after signal ${invocation.signal}`
+          : `exited with code ${invocation.exitCode ?? "unknown"}`;
+      const result = output
+        ? `${output.replace(/\n$/, "")}\nSupervisor ${selectedProfile} ${status}.`
+        : `Supervisor ${selectedProfile} ${status}.`;
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          ...publicInvocation,
+          profile: selectedProfile,
+        },
+      };
+    },
+  );
 
   return server;
 }

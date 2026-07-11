@@ -22,6 +22,8 @@ export interface StartCommandInput {
   rows?: number;
   yieldTimeMs?: number;
   maxOutputTokens?: number;
+  environment?: Record<string, string>;
+  timeoutMs?: number;
 }
 
 export interface WriteStdinInput {
@@ -42,6 +44,7 @@ export interface ProcessSnapshot {
   exitCode?: number;
   signal?: string;
   wallTimeMs: number;
+  timedOut: boolean;
 }
 
 interface ManagedProcess {
@@ -64,6 +67,9 @@ interface ProcessSession {
   exitPromise: Promise<void>;
   resolveExit: () => void;
   cleanupTimer?: NodeJS.Timeout;
+  timeoutTimer?: NodeJS.Timeout;
+  forceKillTimer?: NodeJS.Timeout;
+  timedOut: boolean;
 }
 
 interface ProcessSessionManagerOptions {
@@ -90,6 +96,7 @@ function terminalSize(value: number | undefined, fallback: number): number {
 function processEnvironment(input?: {
   workspaceId?: string;
   workspaceRoot?: string;
+  environment?: Record<string, string>;
 }): Record<string, string> {
   return {
     ...Object.fromEntries(
@@ -105,6 +112,7 @@ function processEnvironment(input?: {
     LC_ALL: process.env.LC_ALL ?? "C.UTF-8",
     ...(input?.workspaceId ? { DEVSPACE_WORKSPACE_ID: input.workspaceId } : {}),
     ...(input?.workspaceRoot ? { DEVSPACE_WORKSPACE_ROOT: input.workspaceRoot } : {}),
+    ...input?.environment,
   };
 }
 
@@ -229,6 +237,7 @@ export class ProcessSessionManager {
     try {
       if (input.tty && process.platform !== "win32") await this.startPty(session, input);
       else this.startPipe(session, input);
+      this.scheduleTimeout(session, input.timeoutMs);
     } catch (error) {
       this.sessions.delete(session.id);
       throw error;
@@ -281,9 +290,24 @@ export class ProcessSessionManager {
     if (session.running) session.process?.kill("SIGTERM");
   }
 
+  async stop(workspaceId: string, sessionId: number): Promise<ProcessSnapshot> {
+    const session = this.getOwnedSession(workspaceId, sessionId);
+    if (session.running) session.process?.kill("SIGTERM");
+    await this.waitForExit(session, 5_000);
+    if (session.running) {
+      session.process?.kill("SIGKILL");
+      await this.waitForExit(session, 1_000);
+    }
+    const snapshot = this.consume(session);
+    if (!session.running) this.removeSession(session.id);
+    return snapshot;
+  }
+
   shutdown(): void {
     for (const session of this.sessions.values()) {
       if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
+      if (session.timeoutTimer) clearTimeout(session.timeoutTimer);
+      if (session.forceKillTimer) clearTimeout(session.forceKillTimer);
       if (session.running) session.process?.kill("SIGTERM");
     }
     this.sessions.clear();
@@ -317,6 +341,7 @@ export class ProcessSessionManager {
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
       running: true,
+      timedOut: false,
       exitPromise,
       resolveExit,
     };
@@ -330,6 +355,7 @@ export class ProcessSessionManager {
       env: processEnvironment({
         workspaceId: input.workspaceId,
         workspaceRoot: input.workspaceRoot,
+        environment: input.environment,
       }),
       stdio: "pipe",
       windowsHide: true,
@@ -364,6 +390,7 @@ export class ProcessSessionManager {
         env: processEnvironment({
           workspaceId: input.workspaceId,
           workspaceRoot: input.workspaceRoot,
+          environment: input.environment,
         }),
         name: "xterm-256color",
         cols: session.columns,
@@ -389,12 +416,30 @@ export class ProcessSessionManager {
     session.running = false;
     session.exitCode = exitCode;
     session.signal = signal;
+    if (session.timeoutTimer) clearTimeout(session.timeoutTimer);
+    if (session.forceKillTimer) clearTimeout(session.forceKillTimer);
     session.resolveExit();
     session.cleanupTimer = setTimeout(
       () => this.sessions.delete(session.id),
       this.completedSessionTtlMs,
     );
     session.cleanupTimer.unref();
+  }
+
+  private scheduleTimeout(session: ProcessSession, timeoutMs: number | undefined): void {
+    if (timeoutMs === undefined) return;
+    const bounded = boundedInteger(timeoutMs, 0, 300_000);
+    if (bounded === 0) return;
+    session.timeoutTimer = setTimeout(() => {
+      if (!session.running) return;
+      session.timedOut = true;
+      session.process?.kill("SIGTERM");
+      session.forceKillTimer = setTimeout(() => {
+        if (session.running) session.process?.kill("SIGKILL");
+      }, 2_000);
+      session.forceKillTimer.unref();
+    }, bounded);
+    session.timeoutTimer.unref();
   }
 
   private append(session: ProcessSession, output: string): void {
@@ -414,6 +459,7 @@ export class ProcessSessionManager {
       exitCode: session.exitCode,
       signal: session.signal,
       wallTimeMs: Date.now() - session.startedAt,
+      timedOut: session.timedOut,
     };
   }
 
@@ -429,6 +475,8 @@ export class ProcessSessionManager {
   private removeSession(sessionId: number): void {
     const session = this.sessions.get(sessionId);
     if (session?.cleanupTimer) clearTimeout(session.cleanupTimer);
+    if (session?.timeoutTimer) clearTimeout(session.timeoutTimer);
+    if (session?.forceKillTimer) clearTimeout(session.forceKillTimer);
     this.sessions.delete(sessionId);
   }
 }

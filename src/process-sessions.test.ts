@@ -54,9 +54,30 @@ const environment = await manager.start({
   cwd: process.cwd(),
   command: `${node} -e "console.log([process.env.NO_COLOR, process.env.TERM, process.env.PAGER, process.env.GIT_PAGER, process.env.GH_PAGER, process.env.CODEX_CI, process.env.DEVSPACE_WORKSPACE_ID, process.env.DEVSPACE_WORKSPACE_ROOT].join(','))"`,
   yieldTimeMs: 2_000,
+  environment: { DEVSPACE_TEST_ENV: "explicit-value" },
 });
 assert.equal(environment.running, false);
 assert.match(environment.output, /1,dumb,cat,cat,cat,1,workspace-a,\/tmp\/devspace-workspace-a/);
+assert.equal(environment.timedOut, false);
+
+const explicitEnvironment = await manager.start({
+  workspaceId: "workspace-a",
+  cwd: process.cwd(),
+  command: `${node} -e "console.log(process.env.DEVSPACE_TEST_ENV)"`,
+  environment: { DEVSPACE_TEST_ENV: "explicit-value" },
+  yieldTimeMs: 2_000,
+});
+assert.match(explicitEnvironment.output, /explicit-value/);
+
+const timed = await manager.start({
+  workspaceId: "workspace-a",
+  cwd: process.cwd(),
+  command: `${node} -e "setInterval(() => {}, 1000)"`,
+  timeoutMs: 50,
+  yieldTimeMs: 2_000,
+});
+assert.equal(timed.running, false);
+assert.equal(timed.timedOut, true);
 
 const background = await manager.start({
   workspaceId: "workspace-a",
@@ -159,6 +180,16 @@ const interrupted = await manager.write({
 });
 assert.equal(interrupted.running, false);
 if (process.platform !== "win32") assert.equal(interrupted.signal, "SIGINT");
+
+const stoppable = await manager.start({
+  workspaceId: "workspace-a",
+  cwd: process.cwd(),
+  command: `${node} -e "setInterval(() => {}, 1000)"`,
+  yieldTimeMs: 5,
+});
+assert.ok(stoppable.sessionId);
+const stopped = await manager.stop("workspace-a", stoppable.sessionId);
+assert.equal(stopped.running, false);
 
 let buffered = await manager.start({
   workspaceId: "workspace-a",

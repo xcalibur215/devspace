@@ -38,6 +38,9 @@ npx @waishnav/devspace config set publicBaseUrl https://devspace.example.com
 | `DEVSPACE_OAUTH_OWNER_TOKEN` | Owner password for OAuth approval. Must be at least 16 characters. |
 | `DEVSPACE_WORKTREE_ROOT` | Directory for managed Git worktrees. Defaults to `~/.devspace/worktrees`. |
 | `DEVSPACE_STATE_DIR` | Directory for SQLite state. Defaults to `~/.local/share/devspace`. |
+| `DEVSPACE_SUPERVISOR_PROFILE` | Hermes profile name. Defaults to `supervisor` on macOS and `vps-supervisor` on Linux. |
+| `DEVSPACE_SUPERVISOR_HOME` | Explicit `HERMES_HOME` passed to supervisor invocations. |
+| `DEVSPACE_SUPERVISOR_COMMAND` | Hermes executable name or absolute path. Defaults to `hermes`. |
 
 ## OAuth
 
@@ -66,6 +69,7 @@ MCP clients discover metadata from:
 | `minimal` | Default. Exposes `open_workspace`, `read`, `write`, `edit`, and `bash`. Clients use `bash` with tools such as `rg`, `find`, and `ls` for inspection. |
 | `full` | Exposes the minimal tools plus dedicated `grep`, `glob`, and `ls` tools. |
 | `codex` | Experimental. Exposes `open_workspace`, `read`, `apply_patch`, `exec_command`, and `write_stdin`. Existing mutation and shell tools are hidden. |
+| `hybrid` | Compatibility mode. Exposes legacy file/search/bash tools plus Codex patch and process tools, workspace metadata, and supervisor invocation. |
 
 `DEVSPACE_MINIMAL_TOOLS` remains a backward-compatible alias when
 `DEVSPACE_TOOL_MODE` is unset: `1` selects `minimal` and `0` selects `full`.
