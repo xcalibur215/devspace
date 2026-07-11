@@ -86,7 +86,7 @@ try {
   const listed = await client.listTools();
   const tools = new Map(listed.tools.map((tool) => [tool.name, tool]));
   const required = [
-    "open_workspace", "workspace_info", "read", "write", "edit", "apply_patch",
+    "list_workspaces", "open_workspace", "workspace_info", "read", "write", "edit", "apply_patch",
     "bash", "exec_command", "write_stdin", "read_process_output", "stop_process",
     "grep", "glob", "ls", "invoke_supervisor",
   ];
@@ -97,6 +97,10 @@ try {
   }
   pass("tool discovery", `${tools.size} tools`);
   pass("schema validation");
+
+  const roots = await client.callTool({ name: "list_workspaces", arguments: {} });
+  assert.ok(roots.structuredContent.roots.some((root) => workspacePath.startsWith(root)));
+  pass("workspace discovery");
 
   const opened = await client.callTool({ name: "open_workspace", arguments: { path: workspacePath } });
   assert.equal(opened.isError, undefined);
@@ -157,6 +161,19 @@ try {
   assert.match(failed.structuredContent.result, /expected-error/);
   pass("non-zero exit handling");
 
+  let gatedMessage = "";
+  try {
+    const gated = await client.callTool({
+      name: "exec_command",
+      arguments: { workspaceId, cmd: "git reset --hard HEAD~1" },
+    });
+    gatedMessage = gated.content?.[0]?.text ?? "";
+  } catch (error) {
+    gatedMessage = String(error);
+  }
+  assert.match(gatedMessage, /requires explicit user approval/);
+  pass("destructive command approval gate");
+
   const timed = await client.callTool({
     name: "exec_command",
     arguments: { workspaceId, cmd: "sleep 5", timeoutMs: 50, yieldTimeMs: 5_000 },
@@ -190,6 +207,26 @@ try {
     arguments: { workspaceId, patch: "*** Begin Patch\n*** Delete File: moved.txt\n*** End Patch" },
   });
   pass("file move and delete");
+
+  if (process.env.DEVSPACE_SMOKE_GIT_MUTATIONS === "1") {
+    await client.callTool({
+      name: "apply_patch",
+      arguments: {
+        workspaceId,
+        patch: "*** Begin Patch\n*** Add File: git-smoke.txt\n+git mutation smoke\n*** End Patch",
+      },
+    });
+    const commit = await client.callTool({
+      name: "exec_command",
+      arguments: {
+        workspaceId,
+        cmd: "git add git-smoke.txt && git commit -m 'test: DevSpace MCP git mutation' && git diff --cached && git branch --show-current",
+        yieldTimeMs: 10_000,
+      },
+    });
+    assert.equal(commit.structuredContent.exitCode, 0);
+    pass("Git add, cached diff, branch, and commit");
+  }
 
   if (process.env.DEVSPACE_SMOKE_SUPERVISOR === "1") {
     const supervisor = await client.callTool({

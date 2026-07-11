@@ -18,6 +18,7 @@ import express from "express";
 import type { Request, Response } from "express";
 import * as z from "zod/v4";
 import { applyPatch } from "./apply-patch.js";
+import { assertCommandApproved } from "./command-policy.js";
 import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
 import {
   logEvent,
@@ -587,13 +588,19 @@ function registerCodexProcessTools(
           .max(300_000)
           .optional()
           .describe("Optional hard timeout in milliseconds. Timed-out commands are terminated and reported."),
+        approvalContext: z
+          .string()
+          .max(20_000)
+          .optional()
+          .describe("Required only for commands that DevSpace identifies as obviously destructive."),
       },
       outputSchema: processOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens, environment, timeoutMs }) => {
+    async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens, environment, timeoutMs, approvalContext }) => {
       const startedAt = performance.now();
+      assertCommandApproved(cmd, approvalContext);
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
       const snapshot = await processSessions.start({
@@ -948,6 +955,27 @@ function createMcpServer(
           skillDiagnostics: workspace.skillDiagnostics,
           instruction,
         },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "list_workspaces",
+    {
+      title: "List workspace roots",
+      description: "List the approved filesystem roots that may be passed to open_workspace. This does not scan unrelated directories.",
+      inputSchema: {},
+      outputSchema: resultOutputSchema({ roots: z.array(z.string()) }),
+      ...toolWidgetDescriptorMeta(config, "workspace"),
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const roots = [...config.allowedRoots];
+      const result = roots.length > 0 ? roots.join("\n") : "No workspace roots configured.";
+      return {
+        content: [textBlock(result)],
+        structuredContent: { result, roots },
       };
     },
   );
@@ -1620,13 +1648,19 @@ function createMcpServer(
           .max(300)
           .optional()
           .describe("Timeout in seconds. Defaults to 30, max 300."),
+        approvalContext: z
+          .string()
+          .max(20_000)
+          .optional()
+          .describe("Required only for commands that DevSpace identifies as obviously destructive."),
       },
       outputSchema: resultOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, workingDirectory, ...input }) => {
+    async ({ workspaceId, workingDirectory, approvalContext, ...input }) => {
       const startedAt = performance.now();
+      assertCommandApproved(input.command, approvalContext);
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(
         workspace,

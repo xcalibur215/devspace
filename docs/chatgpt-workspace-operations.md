@@ -6,7 +6,7 @@ DevSpace exposes authenticated, workspace-scoped development tools over Streamab
 
 Set `DEVSPACE_TOOL_MODE=hybrid` when a connector must support both older ChatGPT tool names and Codex-style calls. Hybrid mode advertises:
 
-- workspace: `open_workspace`, `workspace_info`
+- workspace: `list_workspaces`, `open_workspace`, `workspace_info`
 - files: `read`, `write`, `edit`, `apply_patch`
 - discovery: `grep`, `glob`, `ls`
 - commands: `bash`, `exec_command`
@@ -32,6 +32,7 @@ Override them with `DEVSPACE_SUPERVISOR_PROFILE`, `DEVSPACE_SUPERVISOR_HOME`, an
 - Open only deliberate roots with `DEVSPACE_ALLOWED_ROOTS`.
 - File and command calls cannot select a working directory outside the opened workspace.
 - Normal Git work can run directly. Force pushes, history rewrites, destructive cleans/resets, repository deletion, service destruction, firewall changes, permission changes, and destructive migrations require explicit user approval.
+- DevSpace rejects recognizable catastrophic shell, Git, disk, and database commands unless the caller supplies a visible `approvalContext` from the user.
 - Do not pass secrets through commands or log them. Command environment values are not included in DevSpace tool logs.
 - `invoke_supervisor` is not a silent fallback: its real output, exit code, signal, timeout, and truncation state are returned.
 
