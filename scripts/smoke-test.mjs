@@ -133,6 +133,21 @@ try {
   assert.match(read.content[0].text, /beta/);
   pass("file read");
 
+  const fullWrite = await client.callTool({
+    name: "write",
+    arguments: { workspaceId, path: "write-smoke.txt", content: "full write smoke\n" },
+  });
+  assert.equal(fullWrite.isError, undefined);
+  pass("full-file write");
+
+  const listedFiles = await client.callTool({ name: "ls", arguments: { workspaceId, path: "." } });
+  assert.match(listedFiles.content[0].text, /smoke\.txt/);
+  const globbed = await client.callTool({ name: "glob", arguments: { workspaceId, pattern: "**/*.txt" } });
+  assert.match(globbed.content[0].text, /smoke\.txt/);
+  const searched = await client.callTool({ name: "grep", arguments: { workspaceId, pattern: "beta" } });
+  assert.match(searched.content[0].text, /smoke\.txt/);
+  pass("file list, glob, and content search");
+
   const command = await client.callTool({
     name: "exec_command",
     arguments: {
@@ -160,6 +175,25 @@ try {
   assert.equal(failed.structuredContent.exitCode, 17);
   assert.match(failed.structuredContent.result, /expected-error/);
   pass("non-zero exit handling");
+
+  const longOutput = await client.callTool({
+    name: "exec_command",
+    arguments: {
+      workspaceId,
+      cmd: "node -e \"console.log('x'.repeat(20000))\"",
+      maxOutputTokens: 100,
+      yieldTimeMs: 5_000,
+    },
+  });
+  assert.equal(longOutput.structuredContent.outputTruncated, true);
+  pass("long output truncation");
+
+  const directory = await client.callTool({
+    name: "exec_command",
+    arguments: { workspaceId, cmd: "mkdir smoke-dir && test -d smoke-dir && rmdir smoke-dir", yieldTimeMs: 5_000 },
+  });
+  assert.equal(directory.structuredContent.exitCode, 0);
+  pass("directory creation and cleanup");
 
   let gatedMessage = "";
   try {
@@ -205,6 +239,10 @@ try {
   await client.callTool({
     name: "apply_patch",
     arguments: { workspaceId, patch: "*** Begin Patch\n*** Delete File: moved.txt\n*** End Patch" },
+  });
+  await client.callTool({
+    name: "apply_patch",
+    arguments: { workspaceId, patch: "*** Begin Patch\n*** Delete File: write-smoke.txt\n*** End Patch" },
   });
   pass("file move and delete");
 
