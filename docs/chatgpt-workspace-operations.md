@@ -65,6 +65,8 @@ DEVSPACE_SUPERVISOR_HOME=/explicit/profile/home
 
 On macOS, reload a changed LaunchAgent with `launchctl bootout` followed by `launchctl bootstrap`; `kickstart` alone may retain old environment values. On the VPS, run `systemctl --user daemon-reload` after unit changes and restart only `devspace.service` when its launcher or build changes.
 
+When `DEVSPACE_TRUST_PROXY=1`, DevSpace trusts exactly one reverse-proxy hop (the local tunnel connector); it does not enable Express's permissive trust-all-proxies mode.
+
 ## Troubleshooting
 
 - `Tool bash not found` or `Tool edit not found`: confirm `DEVSPACE_TOOL_MODE=hybrid`, reload the actual service, then run live tool discovery. Verify the process executable points at the intended build.
