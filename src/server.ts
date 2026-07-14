@@ -188,10 +188,6 @@ function serverInstructions(config: ServerConfig): string {
   }
 
   if (config.toolMode === "hybrid") {
-    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Both legacy and Codex-style tools are available. For file modifications you may use ${toolNames.edit} for targeted changes, ${toolNames.write} for new files or complete rewrites, or apply_patch for Codex-style patch blocks. For shell commands use ${toolNames.shell} (simple invocation) or exec_command (advanced with PTY support and interactive write_stdin). Prefer ${toolNames.edit} or apply_patch over ${toolNames.write} when making targeted changes to existing files. Do not create or modify files with ${toolNames.shell} or exec_command; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files. Use ${toolNames.shell} with command-line tools such as grep, rg, find, ls, and tree for search and directory inspection since grep, glob, and ls tools are not available in this mode.${agentsMd}${skills}${showChangesInstruction}`;
-  }
-
-  if (config.toolMode === "hybrid") {
     return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Both compatibility tools (${toolNames.write}, ${toolNames.edit}, ${toolNames.shell}) and Codex-style tools (apply_patch, exec_command, write_stdin, read_process_output, stop_process) are available. Prefer apply_patch or ${toolNames.edit} for targeted file changes and exec_command for commands that need environment variables, timeouts, or process sessions. Use invoke_supervisor only for explicit supervisor requests, approval-gated orchestration, or work direct tools cannot perform. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${showChangesInstruction}`;
   }
 
