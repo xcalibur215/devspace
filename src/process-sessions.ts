@@ -22,6 +22,8 @@ export interface StartCommandInput {
   rows?: number;
   yieldTimeMs?: number;
   maxOutputTokens?: number;
+  environment?: Record<string, string>;
+  timeoutMs?: number;
 }
 
 export interface WriteStdinInput {
@@ -37,11 +39,14 @@ export interface WriteStdinInput {
 export interface ProcessSnapshot {
   sessionId?: number;
   output: string;
+  stdout: string;
+  stderr: string;
   outputTruncated: boolean;
   running: boolean;
   exitCode?: number;
   signal?: string;
   wallTimeMs: number;
+  timedOut: boolean;
 }
 
 interface ManagedProcess {
@@ -58,12 +63,17 @@ interface ProcessSession {
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
+  stdoutBuffer: HeadTailBuffer;
+  stderrBuffer: HeadTailBuffer;
   running: boolean;
   exitCode?: number;
   signal?: string;
   exitPromise: Promise<void>;
   resolveExit: () => void;
   cleanupTimer?: NodeJS.Timeout;
+  timeoutTimer?: NodeJS.Timeout;
+  forceKillTimer?: NodeJS.Timeout;
+  timedOut: boolean;
 }
 
 interface ProcessSessionManagerOptions {
@@ -90,6 +100,7 @@ function terminalSize(value: number | undefined, fallback: number): number {
 function processEnvironment(input?: {
   workspaceId?: string;
   workspaceRoot?: string;
+  environment?: Record<string, string>;
 }): Record<string, string> {
   return {
     ...Object.fromEntries(
@@ -105,6 +116,7 @@ function processEnvironment(input?: {
     LC_ALL: process.env.LC_ALL ?? "C.UTF-8",
     ...(input?.workspaceId ? { DEVSPACE_WORKSPACE_ID: input.workspaceId } : {}),
     ...(input?.workspaceRoot ? { DEVSPACE_WORKSPACE_ROOT: input.workspaceRoot } : {}),
+    ...input?.environment,
   };
 }
 
@@ -229,6 +241,7 @@ export class ProcessSessionManager {
     try {
       if (input.tty && process.platform !== "win32") await this.startPty(session, input);
       else this.startPipe(session, input);
+      this.scheduleTimeout(session, input.timeoutMs);
     } catch (error) {
       this.sessions.delete(session.id);
       throw error;
@@ -281,9 +294,24 @@ export class ProcessSessionManager {
     if (session.running) session.process?.kill("SIGTERM");
   }
 
+  async stop(workspaceId: string, sessionId: number): Promise<ProcessSnapshot> {
+    const session = this.getOwnedSession(workspaceId, sessionId);
+    if (session.running) session.process?.kill("SIGTERM");
+    await this.waitForExit(session, 5_000);
+    if (session.running) {
+      session.process?.kill("SIGKILL");
+      await this.waitForExit(session, 1_000);
+    }
+    const snapshot = this.consume(session);
+    if (!session.running) this.removeSession(session.id);
+    return snapshot;
+  }
+
   shutdown(): void {
     for (const session of this.sessions.values()) {
       if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
+      if (session.timeoutTimer) clearTimeout(session.timeoutTimer);
+      if (session.forceKillTimer) clearTimeout(session.forceKillTimer);
       if (session.running) session.process?.kill("SIGTERM");
     }
     this.sessions.clear();
@@ -316,7 +344,10 @@ export class ProcessSessionManager {
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
+      stdoutBuffer: new HeadTailBuffer(this.maxBufferCharacters),
+      stderrBuffer: new HeadTailBuffer(this.maxBufferCharacters),
       running: true,
+      timedOut: false,
       exitPromise,
       resolveExit,
     };
@@ -330,6 +361,7 @@ export class ProcessSessionManager {
       env: processEnvironment({
         workspaceId: input.workspaceId,
         workspaceRoot: input.workspaceRoot,
+        environment: input.environment,
       }),
       stdio: "pipe",
       windowsHide: true,
@@ -342,9 +374,9 @@ export class ProcessSessionManager {
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
       resize: input.tty ? () => undefined : undefined,
     };
-    child.stdout.on("data", (data: Buffer) => this.append(session, data.toString("utf8")));
-    child.stderr.on("data", (data: Buffer) => this.append(session, data.toString("utf8")));
-    child.on("error", (error) => this.append(session, `${error.message}\n`));
+    child.stdout.on("data", (data: Buffer) => this.append(session, data.toString("utf8"), "stdout"));
+    child.stderr.on("data", (data: Buffer) => this.append(session, data.toString("utf8"), "stderr"));
+    child.on("error", (error) => this.append(session, `${error.message}\n`, "stderr"));
     child.on("close", (code, signal) => this.finish(session, code ?? undefined, signal ?? undefined));
   }
 
@@ -364,6 +396,7 @@ export class ProcessSessionManager {
         env: processEnvironment({
           workspaceId: input.workspaceId,
           workspaceRoot: input.workspaceRoot,
+          environment: input.environment,
         }),
         name: "xterm-256color",
         cols: session.columns,
@@ -378,7 +411,7 @@ export class ProcessSessionManager {
       kill: (signal) => pty.kill(signal),
       resize: (columns, rows) => pty.resize(columns, rows),
     };
-    pty.onData((data) => this.append(session, data));
+    pty.onData((data) => this.append(session, data, "stdout"));
     pty.onExit(({ exitCode, signal }) => {
       this.finish(session, exitCode, signal === 0 ? undefined : String(signal));
     });
@@ -389,6 +422,8 @@ export class ProcessSessionManager {
     session.running = false;
     session.exitCode = exitCode;
     session.signal = signal;
+    if (session.timeoutTimer) clearTimeout(session.timeoutTimer);
+    if (session.forceKillTimer) clearTimeout(session.forceKillTimer);
     session.resolveExit();
     session.cleanupTimer = setTimeout(
       () => this.sessions.delete(session.id),
@@ -397,23 +432,46 @@ export class ProcessSessionManager {
     session.cleanupTimer.unref();
   }
 
-  private append(session: ProcessSession, output: string): void {
+  private scheduleTimeout(session: ProcessSession, timeoutMs: number | undefined): void {
+    if (timeoutMs === undefined) return;
+    const bounded = boundedInteger(timeoutMs, 0, 300_000);
+    if (bounded === 0) return;
+    session.timeoutTimer = setTimeout(() => {
+      if (!session.running) return;
+      session.timedOut = true;
+      session.process?.kill("SIGTERM");
+      session.forceKillTimer = setTimeout(() => {
+        if (session.running) session.process?.kill("SIGKILL");
+      }, 2_000);
+      session.forceKillTimer.unref();
+    }, bounded);
+    session.timeoutTimer.unref();
+  }
+
+  private append(session: ProcessSession, output: string, channel: "stdout" | "stderr"): void {
     session.buffer.append(output);
+    if (channel === "stdout") session.stdoutBuffer.append(output);
+    else session.stderrBuffer.append(output);
   }
 
   private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {
     const limit = boundedInteger(maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
     const maxCharacters = Math.max(256, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
+    const stdout = session.stdoutBuffer.drain(maxCharacters);
+    const stderr = session.stderrBuffer.drain(maxCharacters);
 
     return {
       sessionId: session.running ? session.id : undefined,
       output: buffered.output,
-      outputTruncated: buffered.truncated,
+      stdout: stdout.output,
+      stderr: stderr.output,
+      outputTruncated: buffered.truncated || stdout.truncated || stderr.truncated,
       running: session.running,
       exitCode: session.exitCode,
       signal: session.signal,
       wallTimeMs: Date.now() - session.startedAt,
+      timedOut: session.timedOut,
     };
   }
 
@@ -429,6 +487,8 @@ export class ProcessSessionManager {
   private removeSession(sessionId: number): void {
     const session = this.sessions.get(sessionId);
     if (session?.cleanupTimer) clearTimeout(session.cleanupTimer);
+    if (session?.timeoutTimer) clearTimeout(session.timeoutTimer);
+    if (session?.forceKillTimer) clearTimeout(session.forceKillTimer);
     this.sessions.delete(sessionId);
   }
 }

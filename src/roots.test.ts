@@ -21,7 +21,7 @@ assert.equal(
 );
 
 assert.equal(
-  resolveAllowedPath("~/file.txt", "/workspace", [resolve(home, "file.txt")]),
+  resolveAllowedPath("~/file.txt", "/workspace", [home]),
   resolve(home, "file.txt"),
 );
 

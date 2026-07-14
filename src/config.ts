@@ -28,6 +28,9 @@ export interface ServerConfig {
   subagents: boolean;
   agentDir: string;
   logging: LoggingConfig;
+  supervisorProfile: string;
+  supervisorHome: string;
+  supervisorCommand: string;
 }
 
 function parsePort(value: string | number | undefined): number {
@@ -236,6 +239,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         : parseBoolean(env.DEVSPACE_SUBAGENTS),
     agentDir: resolve(expandHomePath(env.DEVSPACE_AGENT_DIR ?? files.config.agentDir ?? defaultAgentDir())),
     logging: parseLoggingConfig(env),
+    supervisorProfile:
+      env.DEVSPACE_SUPERVISOR_PROFILE?.trim() ||
+      (process.platform === "darwin" ? "supervisor" : "vps-supervisor"),
+    supervisorHome: resolve(
+      expandHomePath(
+        env.DEVSPACE_SUPERVISOR_HOME?.trim() ||
+          join(
+            homedir(),
+            ".hermes",
+            "profiles",
+            process.platform === "darwin" ? "supervisor" : "vps-supervisor",
+          ),
+      ),
+    ),
+    supervisorCommand: env.DEVSPACE_SUPERVISOR_COMMAND?.trim() || "hermes",
   };
 }
 

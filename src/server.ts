@@ -18,6 +18,7 @@ import express from "express";
 import type { Request, Response } from "express";
 import * as z from "zod/v4";
 import { applyPatch } from "./apply-patch.js";
+import { assertCommandApproved } from "./command-policy.js";
 import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
 import {
   logEvent,
@@ -37,6 +38,7 @@ import {
 } from "./pi-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import { ProcessSessionManager, type ProcessSnapshot } from "./process-sessions.js";
+import { invokeSupervisor } from "./supervisor.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { formatPathForPrompt } from "./skills.js";
 import { createWorkspaceStore } from "./workspace-store.js";
@@ -187,6 +189,10 @@ function serverInstructions(config: ServerConfig): string {
 
   if (config.toolMode === "hybrid") {
     return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Both legacy and Codex-style tools are available. For file modifications you may use ${toolNames.edit} for targeted changes, ${toolNames.write} for new files or complete rewrites, or apply_patch for Codex-style patch blocks. For shell commands use ${toolNames.shell} (simple invocation) or exec_command (advanced with PTY support and interactive write_stdin). Prefer ${toolNames.edit} or apply_patch over ${toolNames.write} when making targeted changes to existing files. Do not create or modify files with ${toolNames.shell} or exec_command; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files. Use ${toolNames.shell} with command-line tools such as grep, rg, find, ls, and tree for search and directory inspection since grep, glob, and ls tools are not available in this mode.${agentsMd}${skills}${showChangesInstruction}`;
+  }
+
+  if (config.toolMode === "hybrid") {
+    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Both compatibility tools (${toolNames.write}, ${toolNames.edit}, ${toolNames.shell}) and Codex-style tools (apply_patch, exec_command, write_stdin, read_process_output, stop_process) are available. Prefer apply_patch or ${toolNames.edit} for targeted file changes and exec_command for commands that need environment variables, timeouts, or process sessions. Use invoke_supervisor only for explicit supervisor requests, approval-gated orchestration, or work direct tools cannot perform. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${showChangesInstruction}`;
   }
 
   const inspection = config.toolMode !== "full"
@@ -499,11 +505,14 @@ function processOutputSchema(): z.ZodRawShape {
     signal: z.string().optional(),
     wallTimeMs: z.number().nonnegative(),
     outputTruncated: z.boolean(),
+    timedOut: z.boolean(),
+    stdout: z.string(),
+    stderr: z.string(),
   });
 }
 
 function processToolResponse(
-  tool: "exec_command" | "write_stdin",
+  tool: "exec_command" | "write_stdin" | "read_process_output" | "stop_process",
   workspaceId: string,
   snapshot: ProcessSnapshot,
   summary: Record<string, unknown>,
@@ -529,6 +538,9 @@ function processToolResponse(
       signal: snapshot.signal,
       wallTimeMs: snapshot.wallTimeMs,
       outputTruncated: snapshot.outputTruncated,
+      timedOut: snapshot.timedOut,
+      stdout: snapshot.stdout,
+      stderr: snapshot.stderr,
     },
   };
 }
@@ -573,13 +585,30 @@ function registerCodexProcessTools(
           .max(100_000)
           .optional()
           .describe("Approximate output token budget. Defaults to 10000."),
+        environment: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe("Environment variables to add or override for this command."),
+        timeoutMs: z
+          .number()
+          .int()
+          .min(1)
+          .max(300_000)
+          .optional()
+          .describe("Optional hard timeout in milliseconds. Timed-out commands are terminated and reported."),
+        approvalContext: z
+          .string()
+          .max(20_000)
+          .optional()
+          .describe("Required only for commands that DevSpace identifies as obviously destructive."),
       },
       outputSchema: processOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens }) => {
+    async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens, environment, timeoutMs, approvalContext }) => {
       const startedAt = performance.now();
+      assertCommandApproved(cmd, approvalContext);
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
       const snapshot = await processSessions.start({
@@ -592,6 +621,8 @@ function registerCodexProcessTools(
         rows,
         yieldTimeMs,
         maxOutputTokens,
+        environment,
+        timeoutMs,
       });
 
       logToolCall(config, {
@@ -673,6 +704,55 @@ function registerCodexProcessTools(
         exitCode: snapshot.exitCode,
         wallTimeMs: snapshot.wallTimeMs,
       });
+    },
+  );
+
+  registerAppTool(
+    server,
+    "read_process_output",
+    {
+      title: "Read process output",
+      description: "Read available output from a running process returned by exec_command without writing input.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier used to start the process."),
+        sessionId: z.number().int().positive().describe("Process session identifier returned by exec_command."),
+        yieldTimeMs: z.number().int().min(0).max(110_000).optional(),
+        maxOutputTokens: z.number().int().positive().max(100_000).optional(),
+      },
+      outputSchema: processOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workspaceId, sessionId, yieldTimeMs, maxOutputTokens }) => {
+      workspaces.getWorkspace(workspaceId);
+      const snapshot = await processSessions.write({
+        workspaceId,
+        sessionId,
+        yieldTimeMs,
+        maxOutputTokens,
+      });
+      return processToolResponse("read_process_output", workspaceId, snapshot, { sessionId });
+    },
+  );
+
+  registerAppTool(
+    server,
+    "stop_process",
+    {
+      title: "Stop process",
+      description: "Terminate a running process owned by this workspace, escalating to SIGKILL only if it does not exit promptly.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier used to start the process."),
+        sessionId: z.number().int().positive().describe("Process session identifier returned by exec_command."),
+      },
+      outputSchema: processOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ workspaceId, sessionId }) => {
+      workspaces.getWorkspace(workspaceId);
+      const snapshot = await processSessions.stop(workspaceId, sessionId);
+      return processToolResponse("stop_process", workspaceId, snapshot, { sessionId });
     },
   );
 }
@@ -882,6 +962,61 @@ function createMcpServer(
           agents: visibleAgents,
           skillDiagnostics: workspace.skillDiagnostics,
           instruction,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "list_workspaces",
+    {
+      title: "List workspace roots",
+      description: "List the approved filesystem roots that may be passed to open_workspace. This does not scan unrelated directories.",
+      inputSchema: {},
+      outputSchema: resultOutputSchema({ roots: z.array(z.string()) }),
+      ...toolWidgetDescriptorMeta(config, "workspace"),
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      const roots = [...config.allowedRoots];
+      const result = roots.length > 0 ? roots.join("\n") : "No workspace roots configured.";
+      return {
+        content: [textBlock(result)],
+        structuredContent: { result, roots },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "workspace_info",
+    {
+      title: "Workspace info",
+      description: "Return the root and checkout mode for an existing workspaceId without reopening it.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+      },
+      outputSchema: resultOutputSchema({
+        workspaceId: z.string(),
+        root: z.string(),
+        mode: z.enum(["checkout", "worktree"]),
+        sourceRoot: z.string().optional(),
+      }),
+      ...toolWidgetDescriptorMeta(config, "workspace"),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workspaceId }) => {
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const result = `Workspace ${workspace.id}: ${workspace.root} (${workspace.mode})`;
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          workspaceId: workspace.id,
+          root: workspace.root,
+          mode: workspace.mode,
+          sourceRoot: workspace.sourceRoot,
         },
       };
     },
@@ -1280,7 +1415,7 @@ function createMcpServer(
     );
   }
 
-  if (config.toolMode === "full") {
+  if (config.toolMode === "full" || config.toolMode === "hybrid") {
     registerAppTool(
       server,
       toolNames.grep,
@@ -1521,13 +1656,19 @@ function createMcpServer(
           .max(300)
           .optional()
           .describe("Timeout in seconds. Defaults to 30, max 300."),
+        approvalContext: z
+          .string()
+          .max(20_000)
+          .optional()
+          .describe("Required only for commands that DevSpace identifies as obviously destructive."),
       },
       outputSchema: resultOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, workingDirectory, ...input }) => {
+    async ({ workspaceId, workingDirectory, approvalContext, ...input }) => {
       const startedAt = performance.now();
+      assertCommandApproved(input.command, approvalContext);
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(
         workspace,
@@ -1587,6 +1728,70 @@ function createMcpServer(
     registerCodexProcessTools(server, config, workspaces, processSessions);
   }
 
+  registerAppTool(
+    server,
+    "invoke_supervisor",
+    {
+      title: "Invoke Hermes supervisor",
+      description:
+        "Invoke the configured Hermes supervisor as an explicit fallback or orchestration layer. Ordinary file and command work should use direct DevSpace tools. HERMES_HOME is always passed explicitly, concurrent calls for the same profile are rejected, and recursion is blocked.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
+        task: z.string().min(1).max(100_000).describe("Complete task for the supervisor."),
+        profile: z.string().optional().describe("Optional profile override. Defaults to the host-specific configured supervisor."),
+        workingDirectory: z.string().optional().describe("Working directory relative to the workspace root."),
+        timeoutMs: z.number().int().min(1_000).max(900_000).optional(),
+        approvalContext: z.string().max(20_000).optional().describe("Optional explicit approval context appended to the task."),
+      },
+      outputSchema: resultOutputSchema({
+        exitCode: z.number().int().optional(),
+        signal: z.string().optional(),
+        timedOut: z.boolean(),
+        outputTruncated: z.boolean(),
+        wallTimeMs: z.number().nonnegative(),
+        profile: z.string(),
+      }),
+      ...toolWidgetDescriptorMeta(config, "shell"),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ workspaceId, task, profile, workingDirectory, timeoutMs, approvalContext }) => {
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
+      const selectedProfile = profile?.trim() || config.supervisorProfile;
+      const profileHome = profile?.trim()
+        ? config.supervisorHome.replace(/[^/]+$/, selectedProfile)
+        : config.supervisorHome;
+      const fullTask = approvalContext
+        ? `${task}\n\nExplicit approval context supplied by the MCP caller:\n${approvalContext}`
+        : task;
+      const invocation = await invokeSupervisor({
+        command: config.supervisorCommand,
+        profile: selectedProfile,
+        profileHome,
+        task: fullTask,
+        cwd,
+        timeoutMs,
+      });
+      const { output, ...publicInvocation } = invocation;
+      const status = invocation.timedOut
+        ? "timed out"
+        : invocation.signal
+          ? `exited after signal ${invocation.signal}`
+          : `exited with code ${invocation.exitCode ?? "unknown"}`;
+      const result = output
+        ? `${output.replace(/\n$/, "")}\nSupervisor ${selectedProfile} ${status}.`
+        : `Supervisor ${selectedProfile} ${status}.`;
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          ...publicInvocation,
+          profile: selectedProfile,
+        },
+      };
+    },
+  );
+
   return server;
 }
 
@@ -1616,7 +1821,7 @@ export function createServer(config = loadConfig()): RunningServer {
     : [];
 
   if (config.logging.trustProxy) {
-    app.set("trust proxy", true);
+    app.set("trust proxy", 1);
   }
 
   app.use((req, res, next) => {
