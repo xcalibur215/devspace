@@ -8,6 +8,7 @@ This checkout is the canonical VPS source for the DevSpace MCP server. It is bas
 - Home-prefixed skill paths such as `~/.devspace/skills/...` resolve correctly.
 - Destructive command patterns require explicit approval context.
 - Command execution supports environment overrides, hard timeouts, separate output streams, managed sessions, polling, and termination.
+- Abandoned MCP transports are evicted after 10 minutes of inactivity and the registry is capped at 256 sessions to prevent client reconnects from leaking memory.
 - A first-class supervisor boundary delegates explicit VPS administration to the `vps-supervisor` Hermes profile.
 - Proxy trust is limited to the local tunnel hop.
 

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -53,6 +53,9 @@ import {
 type Transport = StreamableHTTPServerTransport;
 const WORKSPACE_APP_URI = "ui://devspace/workspace-app.html";
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
+const MCP_SESSION_IDLE_TTL_MS = 10 * 60 * 1_000;
+const MCP_SESSION_SWEEP_INTERVAL_MS = 60 * 1_000;
+const MCP_SESSION_MAX = 256;
 const WRITE_TOOL_ANNOTATIONS = {
   readOnlyHint: false,
   destructiveHint: true,
@@ -77,6 +80,42 @@ interface RunningServer {
   config: ServerConfig;
   localAgentProviders: LocalAgentProviderAvailability[];
   close(): void;
+}
+
+interface ManagedTransportSession {
+  transport: Transport;
+  server: McpServer;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
+export function staleSessionIds<T extends { lastSeenAt: number }>(
+  sessions: Map<string, T>,
+  now = Date.now(),
+  idleTtlMs = MCP_SESSION_IDLE_TTL_MS,
+): string[] {
+  return Array.from(sessions.entries())
+    .filter(([, session]) => now - session.lastSeenAt >= idleTtlMs)
+    .map(([sessionId]) => sessionId);
+}
+
+export function overflowSessionIds<T extends { createdAt: number }>(
+  sessions: Map<string, T>,
+  maximum = MCP_SESSION_MAX,
+): string[] {
+  const overflow = Math.max(0, sessions.size - maximum);
+  if (overflow === 0) return [];
+  return Array.from(sessions.entries())
+    .sort(([, left], [, right]) => left.createdAt - right.createdAt)
+    .slice(0, overflow)
+    .map(([sessionId]) => sessionId);
+}
+
+function safeTokenEquals(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  if (left.byteLength !== right.byteLength) return false;
+  return timingSafeEqual(left, right);
 }
 
 type ToolContent =
@@ -1799,12 +1838,28 @@ export function createServer(config = loadConfig()): RunningServer {
     host: config.host,
     ...(allowedHosts ? { allowedHosts } : {}),
   });
-  const transports = new Map<string, Transport>();
+  const transports = new Map<string, ManagedTransportSession>();
   const mcpUrl = new URL("/mcp", config.publicBaseUrl);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
   const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir);
   const bearerAuth = requireBearerAuth({
-    verifier: oauthProvider,
+    verifier: {
+      verifyAccessToken: async (token: string) => {
+        // Accept the owner password as a static, effectively non-expiring
+        // bearer token so ChatGPT and other clients can connect without the
+        // OAuth dance or periodic re-authorization.
+        if (config.oauth.ownerToken && safeTokenEquals(token, config.oauth.ownerToken)) {
+          return {
+            token,
+            clientId: "owner",
+            scopes: config.oauth.scopes,
+            expiresAt: Math.floor(Date.now() / 1000) + 10 * 365 * 24 * 60 * 60,
+            resource: resourceServerUrl,
+          };
+        }
+        return oauthProvider.verifyAccessToken(token);
+      },
+    },
     requiredScopes: [config.oauth.scopes[0] ?? "devspace"],
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
   });
@@ -1812,6 +1867,32 @@ export function createServer(config = loadConfig()): RunningServer {
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager();
   const processSessions = new ProcessSessionManager();
+  const closeTransportSession = (sessionId: string, reason: "idle" | "capacity" | "shutdown") => {
+    const session = transports.get(sessionId);
+    if (!session) return;
+    transports.delete(sessionId);
+    logEvent(config.logging, "info", "mcp_session_evicted", {
+      sessionIdPrefix: sessionIdPrefix(sessionId),
+      reason,
+      ageMs: Date.now() - session.createdAt,
+      idleMs: Date.now() - session.lastSeenAt,
+      remainingSessions: transports.size,
+    });
+    void session.server.close().catch((error) => {
+      logEvent(config.logging, "error", "mcp_session_close_error", {
+        sessionIdPrefix: sessionIdPrefix(sessionId),
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+  const sweepTransportSessions = () => {
+    const now = Date.now();
+    for (const sessionId of staleSessionIds(transports, now)) closeTransportSession(sessionId, "idle");
+    for (const sessionId of overflowSessionIds(transports)) closeTransportSession(sessionId, "capacity");
+  };
+  const sessionSweepTimer = setInterval(sweepTransportSessions, MCP_SESSION_SWEEP_INTERVAL_MS);
+  sessionSweepTimer.unref();
   const localAgentProviders = config.subagents
     ? getLocalAgentProviderAvailabilitySnapshot()
     : [];
@@ -1910,19 +1991,32 @@ export function createServer(config = loadConfig()): RunningServer {
       let transport: Transport | undefined;
 
       if (sessionId) {
-        transport = transports.get(sessionId);
-        if (!transport) {
+        const managedSession = transports.get(sessionId);
+        if (!managedSession) {
           sendJsonRpcError(res, 404, -32000, "Unknown MCP session");
           return;
         }
+        managedSession.lastSeenAt = Date.now();
+        transport = managedSession.transport;
       } else if (initializeRequest) {
+        let server: McpServer | undefined;
         transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (newSessionId) => {
-            if (transport) transports.set(newSessionId, transport);
+            if (transport && server) {
+              const now = Date.now();
+              transports.set(newSessionId, {
+                transport,
+                server,
+                createdAt: now,
+                lastSeenAt: now,
+              });
+              for (const overflowId of overflowSessionIds(transports)) closeTransportSession(overflowId, "capacity");
+            }
             logEvent(config.logging, "info", "mcp_session_created", {
               requestId,
               sessionIdPrefix: sessionIdPrefix(newSessionId),
+              activeSessions: transports.size,
               ...requestLogFields(req, config),
             });
           },
@@ -1931,14 +2025,16 @@ export function createServer(config = loadConfig()): RunningServer {
         transport.onclose = () => {
           const closedSessionId = transport?.sessionId;
           if (closedSessionId) {
-            transports.delete(closedSessionId);
+            const managedSession = transports.get(closedSessionId);
+            if (!managedSession || managedSession.transport === transport) transports.delete(closedSessionId);
             logEvent(config.logging, "info", "mcp_session_closed", {
               sessionIdPrefix: sessionIdPrefix(closedSessionId),
+              activeSessions: transports.size,
             });
           }
         };
 
-        const server = createMcpServer(
+        server = createMcpServer(
           config,
           workspaces,
           reviewCheckpoints,
@@ -1971,6 +2067,8 @@ export function createServer(config = loadConfig()): RunningServer {
     close: () => {
       if (closed) return;
       closed = true;
+      clearInterval(sessionSweepTimer);
+      for (const sessionId of Array.from(transports.keys())) closeTransportSession(sessionId, "shutdown");
       processSessions.shutdown();
       oauthProvider.close();
       workspaceStore.close?.();
