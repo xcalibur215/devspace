@@ -540,8 +540,11 @@ export class ProcessSessionManager {
     session.running = false;
     session.exitCode = exitCode;
     session.signal = signal;
+
     if (session.timeoutTimer) clearTimeout(session.timeoutTimer);
+
     if (session.forceKillTimer) clearTimeout(session.forceKillTimer);
+
     session.resolveExit();
     session.cleanupTimer = setTimeout(
       () => this.sessions.delete(session.id),
@@ -570,7 +573,9 @@ export class ProcessSessionManager {
 
   private clearTimers(session: ProcessSession): void {
     if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
+
     if (session.timeoutTimer) clearTimeout(session.timeoutTimer);
+
     if (session.forceKillTimer) clearTimeout(session.forceKillTimer);
   }
 

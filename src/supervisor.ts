@@ -30,13 +30,21 @@ function validateProfile(profile: string): void {
   }
 }
 
-function appendBounded(current: string, chunk: string): { output: string; truncated: boolean } {
+interface BoundedOutput {
+  output: string;
+  truncated: boolean;
+}
+
+function appendBounded(current: string, chunk: string): BoundedOutput {
   const next = current + chunk;
+
   if (next.length <= MAX_OUTPUT_CHARACTERS) return { output: next, truncated: false };
+
   const marker = "\n... supervisor output truncated ...\n";
   const budget = MAX_OUTPUT_CHARACTERS - marker.length;
   const head = Math.ceil(budget / 2);
   const tail = Math.floor(budget / 2);
+
   return { output: next.slice(0, head) + marker + next.slice(-tail), truncated: true };
 }
 
@@ -45,9 +53,11 @@ export async function invokeSupervisor(
 ): Promise<SupervisorInvocationResult> {
   validateProfile(input.profile);
   await access(input.profileHome);
+
   if (process.env.DEVSPACE_SUPERVISOR_ACTIVE === input.profile) {
     throw new Error(`Refusing recursive invocation of supervisor profile ${input.profile}.`);
   }
+
   if (activeProfiles.has(input.profile)) {
     throw new Error(`Supervisor profile ${input.profile} already has an active DevSpace invocation.`);
   }
@@ -70,6 +80,7 @@ export async function invokeSupervisor(
       ]
         .filter(Boolean)
         .join(delimiter);
+
       const child = spawn(input.command, ["-p", input.profile, "--oneshot", input.task], {
         cwd: input.cwd,
         env: {
@@ -89,15 +100,18 @@ export async function invokeSupervisor(
         output = bounded.output;
         outputTruncated ||= bounded.truncated;
       };
+
       child.stdout.on("data", append);
       child.stderr.on("data", append);
       child.once("error", reject);
 
       const timeoutMs = Math.min(Math.max(input.timeoutMs ?? 300_000, 1_000), 900_000);
+
       const timeout = setTimeout(() => {
         timedOut = true;
         child.kill("SIGTERM");
       }, timeoutMs);
+
       timeout.unref();
 
       child.once("close", (code, signal) => {

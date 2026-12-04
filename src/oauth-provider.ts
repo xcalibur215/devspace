@@ -29,6 +29,7 @@ interface AuthorizationCodeRecord {
 }
 
 const CODE_TTL_MS = 5 * 60 * 1000;
+
 /** Client id reported for requests that authenticate with the owner token itself. */
 export const OWNER_BEARER_CLIENT_ID = "owner";
 const OWNER_BEARER_TTL_SECONDS = 10 * 365 * 24 * 60 * 60;

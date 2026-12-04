@@ -11,8 +11,11 @@ const APPROVAL_GATED_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
 
 export function assertCommandApproved(command: string, approvalContext?: string): void {
   const match = APPROVAL_GATED_PATTERNS.find(({ pattern }) => pattern.test(command));
+
   if (!match) return;
+
   if (approvalContext?.trim()) return;
+
   throw new Error(
     `Command requires explicit user approval because it requests ${match.reason}. ` +
       "Re-call with approval_context containing the user's approval; the context will be visible in the tool invocation.",

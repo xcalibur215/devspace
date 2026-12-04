@@ -106,6 +106,7 @@ test("hybrid mode adds search, process control, and workspace tools to both surf
     cmd: `node -e "process.stdout.write(process.env.DEVSPACE_TEST_VALUE); process.stderr.write('warn')"`,
     environment: { DEVSPACE_TEST_VALUE: "from-env" },
   }));
+
   assert.equal(streams.stdout, "from-env");
   assert.equal(streams.stderr, "warn");
   assert.equal(streams.timed_out, false);
