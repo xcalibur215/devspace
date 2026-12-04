@@ -61,6 +61,9 @@ export interface ToolPayload {
   content?: ToolContent[];
   diff?: string;
   patch?: string;
+  /** Set when the server capped this card copy; the model still received the full result. */
+  truncated?: boolean;
+  omittedLines?: number;
 }
 
 export function isToolName(value: unknown): value is ToolName {

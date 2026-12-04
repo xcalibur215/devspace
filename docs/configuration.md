@@ -83,13 +83,20 @@ sessions.
 
 ## Widgets
 
-`DEVSPACE_WIDGETS` controls ChatGPT Apps iframe usage.
+`DEVSPACE_WIDGETS` controls MCP Apps cards (iframes rendered by ChatGPT, Claude,
+and other hosts that support them). Hosts keep every card and its data for the
+whole conversation, so each card adds memory to long chats.
 
 | Value | Behavior |
 | --- | --- |
-| `full` | Default. Widget UI is attached to exposed workspace, file, edit, and shell tools. |
-| `changes` | Enables the aggregate `show_changes` tool and attaches widget UI to `open_workspace` and `show_changes`. |
-| `off` | Disables widget UI. |
+| `changes` | Default. Enables the aggregate `show_changes` tool and attaches a card to `open_workspace` and `show_changes` only: about one card per turn. |
+| `full` | Attaches a card to every workspace, file, edit, search, and shell tool call. |
+| `off` | Disables cards. |
+
+Cards are plain HTML and CSS with no syntax highlighting. A card only receives
+a copy of a tool result when it renders one, and that copy is capped (256 KB of
+diff for `show_changes`, 64 KB for other tools); the model always receives the
+full result.
 
 ## Skills
 
@@ -163,7 +170,7 @@ DEVSPACE_ALLOWED_ROOTS="$HOME/personal,$HOME/work" \
 DEVSPACE_PUBLIC_BASE_URL="https://devspace.example.com" \
 DEVSPACE_WORKTREE_ROOT="$HOME/.devspace/worktrees" \
 DEVSPACE_TOOL_MODE="minimal" \
-DEVSPACE_WIDGETS="full" \
+DEVSPACE_WIDGETS="changes" \
 npx @waishnav/devspace serve
 ```
 

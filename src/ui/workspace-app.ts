@@ -9,7 +9,6 @@ import {
   isEditTool,
   isExpandableCard,
   isPatchTool,
-  isReadTool,
   isReviewTool,
   isSearchTool,
   isShellTool,
@@ -23,6 +22,7 @@ import {
   type ToolName,
   type ToolResultCard,
 } from "./card-types.js";
+import { renderDiffLines, splitPatchByFile, type PatchFile } from "./diff-view.js";
 import { getPatchDisplayParts } from "./patch-display.js";
 import "./workspace-app.css";
 
@@ -33,16 +33,6 @@ interface ToolDisplay {
   tone: string;
 }
 
-interface MountedPayload {
-  update(options: {
-    card: ToolResultCard;
-    hostContext?: HostContext;
-    errorMessage?: string | null;
-    visibleFileCount?: number;
-  }): void;
-  unmount(): void;
-}
-
 let app: App | null = null;
 let connected = false;
 let connectionError: string | null = null;
@@ -50,8 +40,8 @@ let hostContext: HostContext | undefined;
 let card: ToolResultCard | null = null;
 let expanded = false;
 let reviewFilesExpanded = false;
+const openReviewFiles = new Set<string>();
 let errorMessage: string | null = null;
-let currentPayload: MountedPayload | null = null;
 let currentPayloadContainer: HTMLElement | null = null;
 
 const maybeAppRoot = document.querySelector<HTMLElement>("#app");
@@ -84,6 +74,7 @@ async function boot(): Promise<void> {
       card = null;
       expanded = false;
       reviewFilesExpanded = false;
+      openReviewFiles.clear();
       errorMessage = "No result card is available for this tool result.";
       render();
       return;
@@ -92,6 +83,7 @@ async function boot(): Promise<void> {
     card = { ...structured, tool };
     expanded = false;
     reviewFilesExpanded = false;
+    openReviewFiles.clear();
     errorMessage = null;
     render();
   };
@@ -102,13 +94,9 @@ async function boot(): Promise<void> {
       ...ctx,
     };
     applyHostContext();
-    renderPayloadIfNeeded();
   };
 
-  app.onteardown = async () => {
-    unmountPayload();
-    return {};
-  };
+  app.onteardown = async () => ({});
 
   try {
     await app.connect();
@@ -141,7 +129,7 @@ function applyHostContext(): void {
 }
 
 function render(): void {
-  unmountPayload();
+  currentPayloadContainer = null;
 
   if (connectionError) {
     renderEmpty(connectionError, "error");
@@ -218,8 +206,8 @@ function renderEmpty(message: string, tone: "muted" | "error" = "muted"): void {
   appRoot.replaceChildren(main);
 }
 
-async function renderPayloadIfNeeded(): Promise<void> {
-  if (!card || !currentPayloadContainer || (!expanded && !isReviewTool(card.tool))) return;
+function renderPayloadIfNeeded(): void {
+  if (!card || !currentPayloadContainer || !expanded) return;
 
   const target = currentPayloadContainer;
 
@@ -233,59 +221,15 @@ async function renderPayloadIfNeeded(): Promise<void> {
     return;
   }
 
-  if (shouldUseHeavyPayload(card)) {
-    if (currentPayload) {
-      currentPayload.update({ card, hostContext, errorMessage });
-      return;
-    }
-
-    setPayloadLoading(target, true);
-
-    try {
-      const { mountHeavyPayload } = await import("./heavy-payload.js");
-      if (target !== currentPayloadContainer || !expanded || !card) return;
-
-      setPayloadLoading(target, false);
-      currentPayload = mountHeavyPayload(target, {
-        card,
-        hostContext,
-        errorMessage,
-      });
-    } catch (loadError) {
-      if (target !== currentPayloadContainer || !expanded) return;
-
-      setPayloadLoading(target, false);
-      renderStatus(
-        target,
-        loadError instanceof Error ? loadError.message : "Unable to load details.",
-        "error",
+  if (isPatchTool(card.tool) || isEditTool(card.tool) || isWriteTool(card.tool)) {
+    const patch = card.payload?.patch || card.payload?.diff;
+    if (patch) {
+      target.replaceChildren(
+        ...splitPatchByFile(patch).map((file) => renderDiffLines(file.lines)),
       );
-    }
-    return;
-  }
-
-  if (isReviewTool(card.tool) || isPatchTool(card.tool)) {
-    const visibleFileCount = isReviewTool(card.tool) && !reviewFilesExpanded
-      ? Math.max(3, (card.files ?? []).slice(0, 3).length)
-      : undefined;
-
-    if (currentPayload) {
-      currentPayload.update({ card, hostContext, errorMessage, visibleFileCount });
+      appendTruncationNote(target, card);
       return;
     }
-
-    renderStatus(target, isReviewTool(card.tool) ? "Loading review..." : "Loading diff...");
-
-    const { mountReviewPayload } = await import("./review-payload.js");
-    if (target !== currentPayloadContainer || !card) return;
-
-    currentPayload = mountReviewPayload(target, {
-      card,
-      hostContext,
-      errorMessage,
-      visibleFileCount,
-    });
-    return;
   }
 
   const text = payloadText(card.payload);
@@ -295,21 +239,19 @@ async function renderPayloadIfNeeded(): Promise<void> {
   }
 
   renderPrePayload(target, text, card.tool);
+  appendTruncationNote(target, card);
 }
 
-function shouldUseHeavyPayload(card: ToolResultCard): boolean {
-  return isReadTool(card.tool) || isEditTool(card.tool) || isWriteTool(card.tool);
-}
+function appendTruncationNote(container: HTMLElement, current: ToolResultCard): void {
+  if (!current.payload?.truncated) return;
 
-function unmountPayload(): void {
-  unmountCurrentPayload();
-  currentPayload = null;
-  currentPayloadContainer = null;
-}
-
-function unmountCurrentPayload(): void {
-  currentPayload?.unmount();
-  currentPayload = null;
+  const omitted = current.payload.omittedLines;
+  container.append(element("div", {
+    className: "status muted",
+    text: omitted
+      ? `Card shortened: ${omitted} more ${omitted === 1 ? "line" : "lines"} not shown here.`
+      : "Card shortened: the rest is not shown here.",
+  }));
 }
 
 function renderStatus(
@@ -317,7 +259,6 @@ function renderStatus(
   message: string,
   tone: "muted" | "error" = "muted",
 ): void {
-  unmountCurrentPayload();
   container.replaceChildren(element("div", { className: `status ${tone}`, text: message }));
 }
 
@@ -326,7 +267,6 @@ function renderPrePayload(
   text: string,
   tool: string,
 ): void {
-  unmountCurrentPayload();
   container.replaceChildren(element("pre", { className: `text-payload ${tool}`, text }));
 }
 
@@ -387,10 +327,8 @@ function renderSummaryBadge(card: ToolResultCard): HTMLElement {
 }
 
 function renderReviewCard(card: ToolResultCard, display: ToolDisplay): void {
-  unmountPayload();
-
-  const files = card.files ?? [];
-  const summary = card.summary ?? {};
+  const patchFiles = splitPatchByFile(card.payload?.patch ?? "");
+  const files = reviewFiles(card, patchFiles);
   const visibleFiles = reviewFilesExpanded ? files : files.slice(0, 3);
   const hiddenCount = Math.max(0, files.length - visibleFiles.length);
   const main = element("main", { className: "shell" });
@@ -405,12 +343,19 @@ function renderReviewCard(card: ToolResultCard, display: ToolDisplay): void {
     element("span", { className: "tool-label", text: display.label, title: display.label }),
   );
   header.append(icon, titleGroup, renderSummaryBadge(card));
+  section.append(header);
 
-  const body = element("div", { className: "review-summary" });
-  currentPayloadContainer = body;
+  if (files.length > 0) {
+    const list = element("div", { className: "review-diff-files" });
+    list.append(...visibleFiles.map(renderReviewFile));
+    const body = element("div", { className: "review-summary" });
+    body.append(list);
+    appendTruncationNote(body, card);
+    section.append(body);
+  }
 
-  const actions = element("div", { className: "review-actions" });
   if (hiddenCount > 0) {
+    const actions = element("div", { className: "review-actions" });
     const showMore = element("button", {
       className: "review-action",
       type: "button",
@@ -421,16 +366,90 @@ function renderReviewCard(card: ToolResultCard, display: ToolDisplay): void {
       render();
     });
     actions.append(showMore);
-  }
-
-  section.append(header, body);
-  if (actions.childElementCount > 0) {
     section.append(actions);
   }
 
   main.append(section);
   appRoot.replaceChildren(main);
-  renderPayloadIfNeeded();
+}
+
+interface ReviewFileRow {
+  path: string;
+  additions: number;
+  removals: number;
+  patch?: PatchFile;
+}
+
+function reviewFiles(card: ToolResultCard, patchFiles: PatchFile[]): ReviewFileRow[] {
+  const byPath = new Map(patchFiles.map((file) => [file.path, file]));
+
+  // card.files comes from git numstat, so its counts stay exact even when the
+  // card's copy of the patch was shortened.
+  if (card.files?.length) {
+    return card.files.map((file) => {
+      const path = file.path ?? file.previousPath ?? "unknown";
+      return {
+        path,
+        additions: file.additions ?? 0,
+        removals: file.removals ?? 0,
+        patch: byPath.get(path),
+      };
+    });
+  }
+
+  return patchFiles.map((file) => ({
+    path: file.path,
+    additions: file.additions,
+    removals: file.removals,
+    patch: file,
+  }));
+}
+
+function renderReviewFile(file: ReviewFileRow): HTMLElement {
+  const details = element("details", { className: "review-diff-file" });
+  const summary = element("summary", { className: "review-diff-file-header" });
+  const stats = element("span", { className: "review-diff-file-stats" });
+  stats.append(
+    element("span", { className: "add", text: `+${file.additions}` }),
+    element("span", { className: "remove", text: `-${file.removals}` }),
+  );
+  summary.append(
+    element("span", { className: "review-diff-file-name", text: file.path, title: file.path }),
+    stats,
+  );
+  details.append(summary);
+
+  // Hunks become DOM only when a file is opened. Open files stay open when the
+  // list re-renders (for example after "Show more").
+  const fill = () => {
+    if (details.childElementCount > 1) return;
+
+    if (!file.patch) {
+      details.append(element("div", { className: "status muted", text: "Diff not included in this card." }));
+    } else if (file.patch.binary) {
+      details.append(element("div", { className: "status muted", text: "Binary file changed." }));
+    } else if (file.patch.lines.length === 0) {
+      details.append(element("div", { className: "status muted", text: "No text changes (mode or rename only)." }));
+    } else {
+      details.append(renderDiffLines(file.patch.lines));
+    }
+  };
+
+  details.addEventListener("toggle", () => {
+    if (details.open) {
+      openReviewFiles.add(file.path);
+      fill();
+    } else {
+      openReviewFiles.delete(file.path);
+    }
+  });
+
+  if (openReviewFiles.has(file.path)) {
+    details.open = true;
+    fill();
+  }
+
+  return details;
 }
 
 function renderChevron(isExpanded: boolean, visible: boolean): HTMLElement {
@@ -444,20 +463,6 @@ function renderChevron(isExpanded: boolean, visible: boolean): HTMLElement {
   }
 
   return chevron;
-}
-
-function setPayloadLoading(container: HTMLElement, loading: boolean): void {
-  const header = container.previousElementSibling;
-  const chevron = header?.querySelector<HTMLElement>(".chevron");
-  if (!chevron) return;
-
-  chevron.classList.toggle("loading", loading);
-  chevron.innerHTML = loading
-    ? iconSvg('<circle cx="12" cy="12" r="8" />')
-    : iconSvg('<path d="m6 9 6 6 6-6" />');
-
-  const button = header instanceof HTMLButtonElement ? header : null;
-  if (button) button.setAttribute("aria-busy", String(loading));
 }
 
 function workspacePayloadText(card: ToolResultCard): string {

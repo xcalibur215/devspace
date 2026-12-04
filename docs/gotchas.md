@@ -223,12 +223,12 @@ If a skill appears in `open_workspace`, the model must read that skill's
 
 ## Review Card Does Not Appear
 
-Per-tool widget cards are enabled by default with:
+The aggregate review card is enabled by default with:
 
 ```bash
-DEVSPACE_WIDGETS=full
+DEVSPACE_WIDGETS=changes
 ```
 
-The aggregate `show_changes` tool is only exposed with
-`DEVSPACE_WIDGETS=changes`. Plain MCP clients may ignore ChatGPT Apps widget
-metadata and only show text results.
+`show_changes` is only exposed in that mode. Per-tool cards need
+`DEVSPACE_WIDGETS=full`. Plain MCP clients may ignore MCP Apps card metadata and
+only show text results.

@@ -20,6 +20,7 @@ import * as z from "zod/v4";
 import { applyPatch } from "./apply-patch.js";
 import { assertCommandApproved } from "./command-policy.js";
 import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
+import { cardMeta, toolWidgetDescriptorMeta, WORKSPACE_APP_URI } from "./card-meta.js";
 import {
   logEvent,
   requestIp,
@@ -51,7 +52,6 @@ import {
 } from "./local-agent-availability.js";
 
 type Transport = StreamableHTTPServerTransport;
-const WORKSPACE_APP_URI = "ui://devspace/workspace-app.html";
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
 const MCP_SESSION_IDLE_TTL_MS = 10 * 60 * 1_000;
 const MCP_SESSION_SWEEP_INTERVAL_MS = 60 * 1_000;
@@ -133,58 +133,6 @@ type WorkspaceAppManifest = Record<string, WorkspaceAppManifestEntry>;
 interface DiffStats {
   additions: number;
   removals: number;
-}
-
-type ToolWidgetKind =
-  | "workspace"
-  | "read"
-  | "write"
-  | "edit"
-  | "search"
-  | "directory"
-  | "shell"
-  | "show_changes";
-
-interface ToolDefinitionMeta extends Record<string, unknown> {
-  ui: {
-    resourceUri: string;
-    visibility: ["model"];
-  };
-}
-
-type EmptyToolDefinitionMeta = Record<string, unknown> & {
-  "ui/resourceUri"?: string;
-};
-
-interface ToolWidgetDescriptorMeta {
-  _meta: ToolDefinitionMeta | EmptyToolDefinitionMeta;
-}
-
-function shouldAttachWidget(mode: WidgetMode, kind: ToolWidgetKind): boolean {
-  switch (mode) {
-    case "off":
-      return false;
-    case "changes":
-      return kind === "workspace" || kind === "show_changes";
-    case "full":
-      return true;
-  }
-}
-
-function toolWidgetDescriptorMeta(
-  config: ServerConfig,
-  kind: ToolWidgetKind,
-): ToolWidgetDescriptorMeta {
-  if (!shouldAttachWidget(config.widgets, kind)) return { _meta: {} };
-
-  return {
-    _meta: {
-      ui: {
-        resourceUri: WORKSPACE_APP_URI,
-        visibility: ["model"],
-      },
-    },
-  };
 }
 
 const toolNames = {
@@ -547,6 +495,7 @@ function processOutputSchema(): z.ZodRawShape {
 }
 
 function processToolResponse(
+  mode: WidgetMode,
   tool: "exec_command" | "write_stdin" | "read_process_output" | "stop_process",
   workspaceId: string,
   snapshot: ProcessSnapshot,
@@ -557,14 +506,11 @@ function processToolResponse(
   const outputSummary = textSummary(snapshot.output ? [textBlock(snapshot.output)] : []);
   return {
     content,
-    _meta: {
-      tool,
-      card: {
-        workspaceId,
-        summary: { ...summary, ...outputSummary },
-        payload: { content },
-      },
-    },
+    ...cardMeta(mode, "shell", tool, {
+      workspaceId,
+      summary: { ...summary, ...outputSummary },
+      payload: { content },
+    }),
     structuredContent: {
       result,
       sessionId: snapshot.sessionId,
@@ -638,7 +584,7 @@ function registerCodexProcessTools(
           .describe("Required only for commands that DevSpace identifies as obviously destructive."),
       },
       outputSchema: processOutputSchema(),
-      ...toolWidgetDescriptorMeta(config, "shell"),
+      ...toolWidgetDescriptorMeta(config.widgets, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens, environment, timeoutMs, approvalContext }) => {
@@ -670,7 +616,7 @@ function registerCodexProcessTools(
         durationMs: Math.round(performance.now() - startedAt),
       });
 
-      return processToolResponse("exec_command", workspaceId, snapshot, {
+      return processToolResponse(config.widgets, "exec_command", workspaceId, snapshot, {
         command: cmd,
         workingDirectory: workingDirectory ?? ".",
         running: snapshot.running,
@@ -709,7 +655,7 @@ function registerCodexProcessTools(
           .describe("Approximate output token budget. Defaults to 10000."),
       },
       outputSchema: processOutputSchema(),
-      ...toolWidgetDescriptorMeta(config, "shell"),
+      ...toolWidgetDescriptorMeta(config.widgets, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspaceId, sessionId, chars, columns, rows, yieldTimeMs, maxOutputTokens }) => {
@@ -732,7 +678,7 @@ function registerCodexProcessTools(
         durationMs: Math.round(performance.now() - startedAt),
       });
 
-      return processToolResponse("write_stdin", workspaceId, snapshot, {
+      return processToolResponse(config.widgets, "write_stdin", workspaceId, snapshot, {
         sessionId,
         charactersWritten: chars?.length ?? 0,
         running: snapshot.running,
@@ -755,7 +701,7 @@ function registerCodexProcessTools(
         maxOutputTokens: z.number().int().positive().max(100_000).optional(),
       },
       outputSchema: processOutputSchema(),
-      ...toolWidgetDescriptorMeta(config, "shell"),
+      ...toolWidgetDescriptorMeta(config.widgets, "shell"),
       annotations: { readOnlyHint: true },
     },
     async ({ workspaceId, sessionId, yieldTimeMs, maxOutputTokens }) => {
@@ -766,7 +712,7 @@ function registerCodexProcessTools(
         yieldTimeMs,
         maxOutputTokens,
       });
-      return processToolResponse("read_process_output", workspaceId, snapshot, { sessionId });
+      return processToolResponse(config.widgets, "read_process_output", workspaceId, snapshot, { sessionId });
     },
   );
 
@@ -781,13 +727,13 @@ function registerCodexProcessTools(
         sessionId: z.number().int().positive().describe("Process session identifier returned by exec_command."),
       },
       outputSchema: processOutputSchema(),
-      ...toolWidgetDescriptorMeta(config, "shell"),
+      ...toolWidgetDescriptorMeta(config.widgets, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspaceId, sessionId }) => {
       workspaces.getWorkspace(workspaceId);
       const snapshot = await processSessions.stop(workspaceId, sessionId);
-      return processToolResponse("stop_process", workspaceId, snapshot, { sessionId });
+      return processToolResponse(config.widgets, "stop_process", workspaceId, snapshot, { sessionId });
     },
   );
 }
@@ -890,7 +836,7 @@ function createMcpServer(
         skillDiagnostics: z.array(z.unknown()),
         instruction: z.string(),
       },
-      ...toolWidgetDescriptorMeta(config, "workspace"),
+      ...toolWidgetDescriptorMeta(config.widgets, "workspace"),
       annotations: { readOnlyHint: true },
     },
     async ({ path, mode, baseRef }) => {
@@ -969,22 +915,19 @@ function createMcpServer(
 
       return {
         content: resultContent,
-        _meta: {
-          tool: "open_workspace",
-          card: {
-            workspaceId: workspace.id,
-            root: workspace.root,
-            path: workspace.root,
-            summary: {
-              agentsFiles: loadedAgentsFiles.length,
-              availableAgentsFiles: availableAgentsFileOutputs.length,
-              skills: visibleSkills.length,
-              agentProviders: visibleAgentProviders.length,
-              agents: visibleAgents.length,
-              skillDiagnostics: workspace.skillDiagnostics.length,
-            },
+        ...cardMeta(config.widgets, "workspace", "open_workspace", {
+          workspaceId: workspace.id,
+          root: workspace.root,
+          path: workspace.root,
+          summary: {
+            agentsFiles: loadedAgentsFiles.length,
+            availableAgentsFiles: availableAgentsFileOutputs.length,
+            skills: visibleSkills.length,
+            agentProviders: visibleAgentProviders.length,
+            agents: visibleAgents.length,
+            skillDiagnostics: workspace.skillDiagnostics.length,
           },
-        },
+        }),
         structuredContent: {
           workspaceId: workspace.id,
           root: workspace.root,
@@ -1011,7 +954,7 @@ function createMcpServer(
       description: "List the approved filesystem roots that may be passed to open_workspace. This does not scan unrelated directories.",
       inputSchema: {},
       outputSchema: resultOutputSchema({ roots: z.array(z.string()) }),
-      ...toolWidgetDescriptorMeta(config, "workspace"),
+      _meta: {}, // Returns no card.
       annotations: { readOnlyHint: true },
     },
     async () => {
@@ -1039,7 +982,7 @@ function createMcpServer(
         mode: z.enum(["checkout", "worktree"]),
         sourceRoot: z.string().optional(),
       }),
-      ...toolWidgetDescriptorMeta(config, "workspace"),
+      _meta: {}, // Returns no card.
       annotations: { readOnlyHint: true },
     },
     async ({ workspaceId }) => {
@@ -1098,7 +1041,7 @@ function createMcpServer(
           .describe("Maximum number of lines to read."),
       },
       outputSchema: resultOutputSchema(),
-      ...toolWidgetDescriptorMeta(config, "read"),
+      ...toolWidgetDescriptorMeta(config.widgets, "read"),
       annotations: { readOnlyHint: true },
     },
     async ({ workspaceId, ...input }) => {
@@ -1139,15 +1082,12 @@ function createMcpServer(
 
       return {
         ...response,
-        _meta: {
-          tool: toolNames.read,
-          card: {
-            workspaceId,
-            path: input.path,
-            summary,
-            payload: { content: response.content },
-          },
-        },
+        ...cardMeta(config.widgets, "read", toolNames.read, {
+          workspaceId,
+          path: input.path,
+          summary,
+          payload: { content: response.content },
+        }),
         structuredContent: {
           result: contentText(response.content),
         },
@@ -1173,7 +1113,7 @@ function createMcpServer(
         content: z.string().describe("Complete new file content."),
       },
       outputSchema: resultOutputSchema(),
-      ...toolWidgetDescriptorMeta(config, "write"),
+      ...toolWidgetDescriptorMeta(config.widgets, "write"),
       annotations: WRITE_TOOL_ANNOTATIONS,
     },
     async ({ workspaceId, ...input }) => {
@@ -1211,18 +1151,15 @@ function createMcpServer(
 
       return {
         ...response,
-        _meta: {
-          tool: toolNames.write,
-          card: {
-            workspaceId,
-            path: input.path,
-            summary,
-            payload: {
-              content: response.content,
-              patch,
-            },
+        ...cardMeta(config.widgets, "write", toolNames.write, {
+          workspaceId,
+          path: input.path,
+          summary,
+          payload: {
+            content: response.content,
+            patch,
           },
-        },
+        }),
         structuredContent: {
           result: contentText(response.content),
         },
@@ -1260,7 +1197,7 @@ function createMcpServer(
       outputSchema: resultOutputSchema({
         status: z.literal("applied"),
       }),
-      ...toolWidgetDescriptorMeta(config, "edit"),
+      ...toolWidgetDescriptorMeta(config.widgets, "edit"),
       annotations: EDIT_TOOL_ANNOTATIONS,
     },
     async ({ workspaceId, ...input }) => {
@@ -1300,18 +1237,15 @@ function createMcpServer(
 
       return {
         content: editContent,
-        _meta: {
-          tool: toolNames.edit,
-          card: {
-            workspaceId,
-            path: input.path,
-            summary,
-            payload: {
-              diff: response.details?.diff,
-              patch: response.details?.patch,
-            },
+        ...cardMeta(config.widgets, "edit", toolNames.edit, {
+          workspaceId,
+          path: input.path,
+          summary,
+          payload: {
+            diff: response.details?.diff,
+            patch: response.details?.patch,
           },
-        },
+        }),
         structuredContent: {
           status: "applied",
           result: contentText(editContent),
@@ -1348,7 +1282,7 @@ function createMcpServer(
             }),
           ),
         }),
-        ...toolWidgetDescriptorMeta(config, "edit"),
+        ...toolWidgetDescriptorMeta(config.widgets, "edit"),
         annotations: EDIT_TOOL_ANNOTATIONS,
       },
       async ({ workspaceId, patch }) => {
@@ -1371,19 +1305,16 @@ function createMcpServer(
 
         return {
           content,
-          _meta: {
-            tool: "apply_patch",
-            card: {
-              workspaceId,
-              path: displayPath,
-              summary: {
-                files: applied.files.length,
-                additions: applied.additions,
-                removals: applied.removals,
-              },
-              payload: { patch: applied.patch },
+          ...cardMeta(config.widgets, "edit", "apply_patch", {
+            workspaceId,
+            path: displayPath,
+            summary: {
+              files: applied.files.length,
+              additions: applied.additions,
+              removals: applied.removals,
             },
-          },
+            payload: { patch: applied.patch },
+          }),
           structuredContent: {
             result,
             additions: applied.additions,
@@ -1409,7 +1340,7 @@ function createMcpServer(
             .describe("Workspace identifier returned by open_workspace."),
         },
         outputSchema: resultOutputSchema(),
-        ...toolWidgetDescriptorMeta(config, "show_changes"),
+        ...toolWidgetDescriptorMeta(config.widgets, "show_changes"),
         annotations: { readOnlyHint: true },
       },
       async ({ workspaceId }) => {
@@ -1432,17 +1363,14 @@ function createMcpServer(
 
         return {
           content,
-          _meta: {
-            tool: "show_changes",
-            card: {
-              workspaceId,
-              summary: review.summary,
-              files: review.files,
-              payload: {
-                patch: review.patch,
-              },
+          ...cardMeta(config.widgets, "show_changes", "show_changes", {
+            workspaceId,
+            summary: review.summary,
+            files: review.files,
+            payload: {
+              patch: review.patch,
             },
-          },
+          }),
           structuredContent: {
             result: contentText(content),
           },
@@ -1473,7 +1401,7 @@ function createMcpServer(
           include: z.string().optional().describe("Optional include glob."),
         },
         outputSchema: resultOutputSchema(),
-        ...toolWidgetDescriptorMeta(config, "search"),
+        ...toolWidgetDescriptorMeta(config.widgets, "search"),
         annotations: { readOnlyHint: true },
       },
       async ({ workspaceId, ...input }) => {
@@ -1509,15 +1437,12 @@ function createMcpServer(
 
         return {
           ...response,
-          _meta: {
-            tool: toolNames.grep,
-            card: {
-              workspaceId,
-              path: input.path,
-              summary,
-              payload: { content: response.content },
-            },
-          },
+          ...cardMeta(config.widgets, "search", toolNames.grep, {
+            workspaceId,
+            path: input.path,
+            summary,
+            payload: { content: response.content },
+          }),
           structuredContent: {
             result: contentText(response.content),
           },
@@ -1543,7 +1468,7 @@ function createMcpServer(
             .describe("Optional path scope relative to the workspace root."),
         },
         outputSchema: resultOutputSchema(),
-        ...toolWidgetDescriptorMeta(config, "search"),
+        ...toolWidgetDescriptorMeta(config.widgets, "search"),
         annotations: { readOnlyHint: true },
       },
       async ({ workspaceId, ...input }) => {
@@ -1579,15 +1504,12 @@ function createMcpServer(
 
         return {
           ...response,
-          _meta: {
-            tool: toolNames.glob,
-            card: {
-              workspaceId,
-              path: input.path,
-              summary,
-              payload: { content: response.content },
-            },
-          },
+          ...cardMeta(config.widgets, "search", toolNames.glob, {
+            workspaceId,
+            path: input.path,
+            summary,
+            payload: { content: response.content },
+          }),
           structuredContent: {
             result: contentText(response.content),
           },
@@ -1613,7 +1535,7 @@ function createMcpServer(
             ),
         },
         outputSchema: resultOutputSchema(),
-        ...toolWidgetDescriptorMeta(config, "directory"),
+        ...toolWidgetDescriptorMeta(config.widgets, "directory"),
         annotations: { readOnlyHint: true },
       },
       async ({ workspaceId, ...input }) => {
@@ -1645,15 +1567,12 @@ function createMcpServer(
 
         return {
           ...response,
-          _meta: {
-            tool: toolNames.ls,
-            card: {
-              workspaceId,
-              path: input.path,
-              summary,
-              payload: { content: response.content },
-            },
-          },
+          ...cardMeta(config.widgets, "directory", toolNames.ls, {
+            workspaceId,
+            path: input.path,
+            summary,
+            payload: { content: response.content },
+          }),
           structuredContent: {
             result: contentText(response.content),
           },
@@ -1699,7 +1618,7 @@ function createMcpServer(
           .describe("Required only for commands that DevSpace identifies as obviously destructive."),
       },
       outputSchema: resultOutputSchema(),
-      ...toolWidgetDescriptorMeta(config, "shell"),
+      ...toolWidgetDescriptorMeta(config.widgets, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspaceId, workingDirectory, approvalContext, ...input }) => {
@@ -1743,15 +1662,12 @@ function createMcpServer(
 
       return {
         ...response,
-        _meta: {
-          tool: toolNames.shell,
-          card: {
-            workspaceId,
-            path: workingDirectory,
-            summary,
-            payload: { content: response.content },
-          },
-        },
+        ...cardMeta(config.widgets, "shell", toolNames.shell, {
+          workspaceId,
+          path: workingDirectory,
+          summary,
+          payload: { content: response.content },
+        }),
         structuredContent: {
           result: contentText(response.content),
         },
@@ -1787,7 +1703,7 @@ function createMcpServer(
         wallTimeMs: z.number().nonnegative(),
         profile: z.string(),
       }),
-      ...toolWidgetDescriptorMeta(config, "shell"),
+      _meta: {}, // Returns no card.
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspaceId, task, profile, workingDirectory, timeoutMs, approvalContext }) => {
