@@ -378,6 +378,11 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       return processToolResponse(snapshot);
     },
   );
+}
+
+/** read_process_output and stop_process: explicit polling and termination for exec_command sessions. */
+export function registerProcessControlTools(context: ToolRegistrationContext): void {
+  const { server, config, workspaces, processSessions } = context;
 
   server.registerTool(
     "read_process_output",

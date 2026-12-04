@@ -12,6 +12,9 @@ export const toolNames = {
   write: "write",
   edit: "edit",
   shell: "bash",
+  grep: "grep",
+  glob: "glob",
+  ls: "ls",
 } as const;
 
 export const workspaceIdDescription =
@@ -89,7 +92,8 @@ export interface ToolInstructionContext {
   skills: string;
 }
 
-export type ToolSurfaceName = "codex" | "claude";
+/** `hybrid` offers both the Claude and Codex tools plus grep, glob, and ls. It is never detected, only configured. */
+export type ToolSurfaceName = "codex" | "claude" | "hybrid";
 
 export interface ToolSurface {
   register(context: ToolRegistrationContext): void;

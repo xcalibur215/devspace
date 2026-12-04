@@ -1139,6 +1139,7 @@ export function createServer(
   const modernSurfaces = {
     codex: compileModernSurface("codex"),
     claude: compileModernSurface("claude"),
+    hybrid: compileModernSurface("hybrid"),
   } satisfies Record<ToolSurfaceName, ReturnType<typeof compileModernSurface>>;
 
   const logMcpHandlerError = (error: Error) => logEvent(

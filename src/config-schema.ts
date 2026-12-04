@@ -24,10 +24,19 @@ const storageConfigSchema = z.object({
 }).strict().prefault({});
 
 const toolsConfigSchema = z.object({
-  mode: z.enum(["claude", "codex"]).optional().meta({
+  mode: z.enum(["claude", "codex", "hybrid"]).optional().meta({
     description:
-      "Optional override. When unset, DevSpace picks the tool surface from the connecting MCP host.",
+      "Optional override. When unset, DevSpace picks the tool surface from the connecting MCP host. `hybrid` offers both surfaces plus grep, glob, and ls to every host.",
   }),
+}).strict().prefault({});
+
+const supervisorConfigSchema = z.object({
+  profile: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).optional()
+    .describe("Hermes profile invoke_supervisor runs. Defaults to `supervisor` on macOS and `vps-supervisor` elsewhere."),
+  home: z.string().trim().min(1).optional()
+    .describe("HERMES_HOME for the profile. Defaults to ~/.hermes/profiles/<profile>."),
+  command: z.string().trim().min(1).default("hermes")
+    .describe("Hermes executable."),
 }).strict().prefault({});
 
 const uiConfigSchema = z.object({
@@ -95,6 +104,7 @@ export const devspaceConfigSchema = z.object({
   activity: activityConfigSchema,
   artifacts: artifactsConfigSchema,
   skills: skillsConfigSchema,
+  supervisor: supervisorConfigSchema,
   // Absent means "never configured", which differs from an explicit `enabled: false`.
   subagents: subagentsConfigSchema.optional(),
   logging: loggingConfigSchema,

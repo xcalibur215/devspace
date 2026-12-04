@@ -144,6 +144,50 @@ test("server.trustProxy accepts loopback and rejects unsupported presets", (t) =
   );
 });
 
+test("tools.mode accepts hybrid as an explicit override", (t) => {
+  const { env } = serverConfigDir(t);
+  assert.equal(loadConfig(env).toolSurfaceOverride, undefined);
+  writeDevspaceConfig({ configVersion: 1, tools: { mode: "hybrid" } }, env);
+  assert.equal(loadConfig(env).toolSurfaceOverride, "hybrid");
+});
+
+test("the supervisor comes from the config file, platform defaults, and launcher variables", (t) => {
+  const { env } = serverConfigDir(t);
+  const defaultProfile = process.platform === "darwin" ? "supervisor" : "vps-supervisor";
+
+  assert.deepEqual(loadConfig(env).supervisor, {
+    profile: defaultProfile,
+    home: join(homedir(), ".hermes", "profiles", defaultProfile),
+    command: "hermes",
+  });
+
+  writeDevspaceConfig({
+    configVersion: 1,
+    supervisor: { profile: "ops", home: "~/hermes/ops", command: "/opt/hermes" },
+  }, env);
+  assert.deepEqual(loadConfig(env).supervisor, {
+    profile: "ops",
+    home: join(homedir(), "hermes", "ops"),
+    command: "/opt/hermes",
+  });
+
+  assert.deepEqual(loadConfig({
+    ...env,
+    DEVSPACE_SUPERVISOR_PROFILE: "custom-supervisor",
+    DEVSPACE_SUPERVISOR_HOME: "~/.hermes/profiles/custom-supervisor",
+    DEVSPACE_SUPERVISOR_COMMAND: "/custom/hermes",
+  }).supervisor, {
+    profile: "custom-supervisor",
+    home: join(homedir(), ".hermes", "profiles", "custom-supervisor"),
+    command: "/custom/hermes",
+  });
+
+  assert.throws(
+    () => writeDevspaceConfig({ configVersion: 1, supervisor: { profile: "../escape" } }, env),
+    /profile/,
+  );
+});
+
 test("a config file that omits subagents disables them for the server but not for agent commands", (t) => {
   const unconfiguredDir = tempConfigDir(t, "devspace-config-unconfigured-test-");
   const serverEnv = { DEVSPACE_CONFIG_DIR: unconfiguredDir, DEVSPACE_OAUTH_OWNER_TOKEN: "test-owner-token-that-is-long-enough" };

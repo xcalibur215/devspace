@@ -101,11 +101,12 @@
       "type": "object",
       "properties": {
         "mode": {
-          "description": "Optional override. When unset, DevSpace picks the tool surface from the connecting MCP host.",
+          "description": "Optional override. When unset, DevSpace picks the tool surface from the connecting MCP host. `hybrid` offers both surfaces plus grep, glob, and ls to every host.",
           "type": "string",
           "enum": [
             "claude",
-            "codex"
+            "codex",
+            "hybrid"
           ]
         }
       },
@@ -176,6 +177,29 @@
         },
         "agentDir": {
           "default": "~/.codex",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "supervisor": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "Hermes profile invoke_supervisor runs. Defaults to `supervisor` on macOS and `vps-supervisor` elsewhere.",
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+        },
+        "home": {
+          "description": "HERMES_HOME for the profile. Defaults to ~/.hermes/profiles/<profile>.",
+          "type": "string",
+          "minLength": 1
+        },
+        "command": {
+          "default": "hermes",
+          "description": "Hermes executable.",
           "type": "string",
           "minLength": 1
         }

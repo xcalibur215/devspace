@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { expandHomePath } from "./roots.js";
 import type { LoggingConfig } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
@@ -28,7 +29,7 @@ export interface ServerConfig extends AgentConfig {
   allowedHosts: string[];
   publicBaseUrl: string;
   /** Explicit `tools.mode`; when set it wins over host detection. */
-  toolSurfaceOverride: "claude" | "codex" | undefined;
+  toolSurfaceOverride: "claude" | "codex" | "hybrid" | undefined;
   experimentalCodeMode: boolean;
   uiEnabled: boolean;
   activity: { enabled: boolean; maxTurns: number };
@@ -38,6 +39,14 @@ export interface ServerConfig extends AgentConfig {
   skillPaths: string[];
   devspaceSkillsDir: string;
   logging: LoggingConfig;
+  supervisor: SupervisorConfig;
+}
+
+/** The Hermes profile behind invoke_supervisor. */
+export interface SupervisorConfig {
+  profile: string;
+  home: string;
+  command: string;
 }
 
 /**
@@ -115,6 +124,27 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       ...stored.logging,
       trustProxy: stored.server.trustProxy,
     },
+    supervisor: supervisorConfig(stored.supervisor, env),
+  };
+}
+
+/** The config file sets the supervisor; DEVSPACE_SUPERVISOR_* variables from existing launchers override it. */
+function supervisorConfig(
+  stored: DevspaceFiles["config"]["supervisor"],
+  env: NodeJS.ProcessEnv,
+): SupervisorConfig {
+  const profile = env.DEVSPACE_SUPERVISOR_PROFILE?.trim()
+    || stored.profile
+    || (process.platform === "darwin" ? "supervisor" : "vps-supervisor");
+
+  const home = env.DEVSPACE_SUPERVISOR_HOME?.trim()
+    || stored.home
+    || join(homedir(), ".hermes", "profiles", profile);
+
+  return {
+    profile,
+    home: normalizePath(home),
+    command: env.DEVSPACE_SUPERVISOR_COMMAND?.trim() || stored.command,
   };
 }
 

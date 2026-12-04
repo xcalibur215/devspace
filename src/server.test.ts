@@ -6,7 +6,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { platform, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -53,6 +53,16 @@ test("tool surfaces expose the expected host-facing tools", async (t) => {
       surface: "codex",
       expected: ["open_workspace", "read", "apply_patch", "exec_command", "write_stdin", "show_changes"],
     },
+    {
+      surface: "hybrid",
+      expected: [
+        "open_workspace", "read", "show_changes",
+        "write", "edit", "bash",
+        "apply_patch", "exec_command", "write_stdin", "read_process_output", "stop_process",
+        "grep", "glob", "ls",
+        "list_workspaces", "workspace_info", "invoke_supervisor",
+      ],
+    },
   ];
 
   for (const { surface, expected } of cases) {
@@ -66,6 +76,58 @@ test("tool surfaces expose the expected host-facing tools", async (t) => {
       );
     });
   }
+});
+
+test("hybrid mode adds search, process control, and workspace tools to both surfaces", { skip: process.platform === "win32" }, async (t) => {
+  const context = await fixture(t, { surface: "hybrid", uiEnabled: false, git: true });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+  const call = (name: string, args: JsonObject = {}) => context.client.callTool({ name, arguments: { workspace_id: workspaceId, ...args } });
+
+  await mkdir(join(context.project, "src"), { recursive: true });
+  await writeFile(join(context.project, "src", "needle.ts"), "export const needle = 42;\n");
+
+  const grep = structuredContent(await call("grep", { pattern: "needle", include: "*.ts" }));
+  assert.match(String(grep.result), /needle\.ts/);
+  const glob = structuredContent(await call("glob", { pattern: "**/*.ts" }));
+  assert.match(String(glob.result), /src\/needle\.ts/);
+  const listed = structuredContent(await call("ls", { path: "src" }));
+  assert.match(String(listed.result), /needle\.ts/);
+  const escaped = await call("ls", { path: "../.." });
+  assert.equal(escaped.isError, true);
+
+  const info = structuredContent(await call("workspace_info"));
+  assert.equal(info.root, context.project);
+  assert.equal(info.mode, "checkout");
+  const roots = structuredContent(await context.client.callTool({ name: "list_workspaces", arguments: {} }));
+  assert.deepEqual(roots.roots, [dirname(context.project)]);
+
+  const streams = structuredContent(await call("exec_command", {
+    cmd: `node -e "process.stdout.write(process.env.DEVSPACE_TEST_VALUE); process.stderr.write('warn')"`,
+    environment: { DEVSPACE_TEST_VALUE: "from-env" },
+  }));
+  assert.equal(streams.stdout, "from-env");
+  assert.equal(streams.stderr, "warn");
+  assert.equal(streams.timed_out, false);
+
+  const timed = structuredContent(await call("exec_command", { cmd: "sleep 30", timeout_ms: 200 }));
+  assert.equal(timed.timed_out, true);
+  assert.equal(timed.running, false);
+
+  const gated = await call("exec_command", { cmd: "git reset --hard HEAD" });
+  assert.equal(gated.isError, true);
+  assert.match(JSON.stringify(gated.content), /requires explicit user approval/);
+  const gatedBash = await call("bash", { command: "git clean -fdx" });
+  assert.equal(gatedBash.isError, true);
+  const approved = structuredContent(await call("exec_command", { cmd: "git reset --hard HEAD", approval_context: "The user asked for a hard reset." }));
+  assert.equal(approved.exit_code, 0);
+
+  const running = structuredContent(await call("exec_command", { cmd: "echo begin; sleep 30", yield_time_ms: 300 }));
+  assert.equal(running.running, true);
+  const polled = structuredContent(await call("read_process_output", { session_id: running.session_id, yield_time_ms: 0 }));
+  assert.equal(polled.running, true);
+  const stopped = structuredContent(await call("stop_process", { session_id: running.session_id }));
+  assert.equal(stopped.running, false);
 });
 
 test("experimental Code Mode bootstraps real tools and executes through MCP", async (t) => {
