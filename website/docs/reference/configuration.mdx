@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: The complete ~/.devspace/config.jsonc reference — server, workspaces, tools, activity, skills, subagents, logging, and OAuth.
+description: The complete ~/.devspace/config.jsonc reference — server, workspaces, tools, supervisor, activity, skills, subagents, logging, and OAuth.
 ---
 
 DevSpace stores durable settings in `~/.devspace/config.jsonc`. It accepts
@@ -35,8 +35,10 @@ changes, including allowed roots. Changes on disk do not hot-reload.
     "worktreeRoot": "~/.devspace/worktrees",
   },
   "storage": { "stateDir": "~/.local/share/devspace" },
-  // Optional: "codex" or "claude" gives every host that surface.
+  // Optional: "codex", "claude", or "hybrid" gives every host that surface.
   // "tools": { "mode": "claude" },
+  // Optional: the Hermes supervisor behind invoke_supervisor (hybrid only).
+  // "supervisor": { "profile": "supervisor", "command": "hermes" },
   "ui": { "enabled": true },
   "activity": { "enabled": true, "maxTurns": 200 },
   "artifacts": { "enabled": false, "maxFileBytes": 104857600 },
@@ -82,10 +84,29 @@ current working directory. `worktreeRoot` is where managed worktrees live.
 
 ## Tools and UI
 
-DevSpace picks the tool surface for each host. `tools.mode` (`codex` or
-`claude`) is an optional override that gives every host that surface — see
-[Tool surfaces](/connect/tool-surfaces). `ui.enabled: false` removes widget
-metadata but keeps `show_changes`.
+DevSpace picks the tool surface for each host. `tools.mode` (`codex`,
+`claude`, or `hybrid`) is an optional override that gives every host that
+surface — see [Tool surfaces](/connect/tool-surfaces). `hybrid` registers the
+Claude and Codex tools together and adds `grep`, `glob`, `ls`,
+`read_process_output`, `stop_process`, `list_workspaces`, `workspace_info`, and
+`invoke_supervisor`. `ui.enabled: false` removes widget metadata but keeps
+`show_changes`.
+
+On every surface, `exec_command` and `bash` refuse a small set of obviously
+destructive commands, such as `git reset --hard` or a force push, unless the
+call carries an `approval_context` recording the user's approval. This is a
+guard against accidents, not a sandbox.
+
+## Supervisor
+
+`invoke_supervisor`, offered by the `hybrid` surface, runs one task through a
+Hermes profile (`<command> -p <profile> --oneshot <task>`) inside a workspace
+and returns its bounded output. `supervisor.profile` defaults to `supervisor`
+on macOS and `vps-supervisor` elsewhere, `supervisor.home` to
+`~/.hermes/profiles/<profile>`, and `supervisor.command` to `hermes`. The
+`DEVSPACE_SUPERVISOR_PROFILE`, `DEVSPACE_SUPERVISOR_HOME`, and
+`DEVSPACE_SUPERVISOR_COMMAND` environment variables override them. A profile
+runs one invocation at a time and cannot invoke itself.
 
 ## Activity
 

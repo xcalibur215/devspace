@@ -14,6 +14,7 @@ keeps the same tool list across requests.
 
 To give every host one surface, set `tools.mode` to `"codex"` or `"claude"` in
 `~/.devspace/config.jsonc` and restart `serve`. When set, it wins over detection.
+`"hybrid"` is only available as an override; it is never detected.
 [Experimental code mode](/connect/code-mode) overrides both surfaces with
 JavaScript tool composition.
 
@@ -38,10 +39,19 @@ JavaScript tool composition.
     | `bash` | Run a shell command. |
     | `show_changes` | Same as above. |
   </Tab>
+  <Tab title="hybrid (override only)">
+    | Tool | Purpose |
+    | --- | --- |
+    | All Claude and Codex tools | Both sets above, side by side. |
+    | `grep`, `glob`, `ls` | Read-only search and listing inside the workspace. |
+    | `read_process_output`, `stop_process` | Poll or stop a process session without writing input. |
+    | `list_workspaces`, `workspace_info` | List allowed roots; describe an open workspace. |
+    | `invoke_supervisor` | Run one task through the configured Hermes supervisor profile. See [Configuration](/reference/configuration#supervisor). |
+  </Tab>
 </Tabs>
 
-Dedicated `grep`, `glob`, and `ls` tools are intentionally absent; the shell
-tool uses `rg`, `find`, and `ls`. File writes go through the edit tools rather
+On the `codex` and `claude` surfaces, dedicated `grep`, `glob`, and `ls` tools
+are intentionally absent; the shell tool uses `rg`, `find`, and `ls`. File writes go through the edit tools rather
 than shell redirection.
 
 On the Codex surface, set `tty: true` only for commands that need a terminal.
