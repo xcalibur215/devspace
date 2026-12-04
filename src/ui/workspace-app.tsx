@@ -128,6 +128,7 @@ async function boot(): Promise<void> {
     connectionError = connectError instanceof Error
       ? connectError.message
       : String(connectError);
+    console.error("DevSpace widget could not connect to the host:", connectError);
   }
 
   const initialResult = pendingToolResult ?? chatGptRestoredResult();
@@ -150,7 +151,7 @@ async function applyToolResult(result: CallToolResult): Promise<void> {
   }
 
   if (decoded.kind === "invalid") {
-    clearCard("No result card is available for this tool result.");
+    clearCard(null);
 
     return;
   }
@@ -195,7 +196,7 @@ function setCard(nextCard: ToolResultCard): void {
   render();
 }
 
-function clearCard(message: string): void {
+function clearCard(message: string | null): void {
   pendingReviewKey = null;
   card = null;
   errorMessage = message;
@@ -264,20 +265,15 @@ function applyHostContext(): void {
 function render(): void {
   unmountPayload();
 
-  if (connectionError) {
-    renderEmpty(connectionError, "error");
-
-    return;
-  }
-
-  if (!connected) {
-    renderEmpty("Connecting to host...");
-
-    return;
-  }
-
-  if (!card) {
-    renderEmpty(errorMessage ?? "Waiting for a tool result.", errorMessage ? "error" : "muted");
+  // The host already shows the tool call's own status, so the widget stays
+  // empty until it has a card. Only a failed review reload is worth a block:
+  // the user asked to see those changes and would otherwise see nothing.
+  if (connectionError || !connected || !card) {
+    if (!connectionError && errorMessage) {
+      renderError(errorMessage);
+    } else {
+      appRoot.replaceChildren();
+    }
 
     return;
   }
@@ -345,9 +341,9 @@ function render(): void {
   renderPayloadIfNeeded();
 }
 
-function renderEmpty(message: string, tone: "muted" | "error" = "muted"): void {
+function renderError(message: string): void {
   const main = element("main", { className: "shell" });
-  main.append(element("section", { className: `empty ${tone}`, text: message }));
+  main.append(element("section", { className: "empty error", text: message }));
   appRoot.replaceChildren(main);
 }
 
