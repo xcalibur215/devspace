@@ -357,9 +357,7 @@ function workspaceAppHtml(config: ServerConfig): string {
 ${stylesheets}
   </head>
   <body>
-    <main id="app" class="shell">
-      <section class="empty">Waiting for a tool result.</section>
-    </main>
+    <main id="app" class="shell"></main>
   </body>
 </html>`;
 }
