@@ -29,6 +29,9 @@ interface AuthorizationCodeRecord {
 }
 
 const CODE_TTL_MS = 5 * 60 * 1000;
+/** Client id reported for requests that authenticate with the owner token itself. */
+export const OWNER_BEARER_CLIENT_ID = "owner";
+const OWNER_BEARER_TTL_SECONDS = 10 * 365 * 24 * 60 * 60;
 
 function randomToken(): string {
   return randomBytes(32).toString("base64url");
@@ -264,6 +267,19 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
+    // The owner token is also accepted as a static bearer, so a client can connect
+    // without the OAuth exchange or periodic re-authorization. Whoever holds it can
+    // already authorize any client through the consent page.
+    if (safeEquals(token, this.config.ownerToken)) {
+      return {
+        token,
+        clientId: OWNER_BEARER_CLIENT_ID,
+        scopes: this.config.scopes,
+        expiresAt: Math.floor(Date.now() / 1000) + OWNER_BEARER_TTL_SECONDS,
+        resource: this.resourceServerUrl,
+      };
+    }
+
     const record = this.oauthStore.getAccessToken(hashToken(token));
 
     if (!record || record.expiresAt < Math.floor(Date.now() / 1000)) {

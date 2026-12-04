@@ -79,3 +79,49 @@ test("HTTP MCP enforces canonical and exact alias bearer resources", async (t) =
     if (accepted) assert.match(body, /"serverInfo"/);
   }
 });
+
+test("HTTP MCP accepts the owner token itself as a bearer", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-http-owner-bearer-"));
+
+  const env = writeTestDevspaceConfig(join(root, "config"), {
+    server: { publicBaseUrl: "https://agent.example.com" },
+    storage: { stateDir: join(root, "state") },
+    workspaces: { allowedRoots: [root] },
+    logging: { level: "silent" },
+  });
+
+  const config = loadConfig(env);
+  const running = createServer(config);
+  const listener = running.app.listen(0, "127.0.0.1");
+  t.after(async () => {
+    await running.close();
+    listener.closeAllConnections();
+    await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(listener, "listening");
+  const address = listener.address();
+  assert.ok(address && !isJsonString(address));
+
+  const initialize = (token: string) => fetch(`http://127.0.0.1:${address.port}/mcp`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "owner-bearer-test", version: "1.0.0" } },
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+
+  const accepted = await initialize(config.oauth.ownerToken);
+  const body = await accepted.text();
+  assert.equal(accepted.status, 200, body);
+  assert.match(body, /"serverInfo"/);
+
+  const rejected = await initialize(`${config.oauth.ownerToken}x`);
+  assert.equal(rejected.status, 401);
+});
