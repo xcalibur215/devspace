@@ -76,6 +76,73 @@ test("commands run with a non-interactive environment and workspace identity", a
   assert.match(environment.output, /1,dumb,cat,cat,cat,1,workspace-a,\/tmp\/devspace-workspace-a/);
 });
 
+test("stdout and stderr are reported separately as well as combined", async (t) => {
+  const manager = createManager(t);
+
+  const separated = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "process.stdout.write('out'); process.stderr.write('err')"`,
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(separated.stdout, "out");
+  assert.equal(separated.stderr, "err");
+  assert.match(separated.output, /out/);
+  assert.match(separated.output, /err/);
+  assert.equal(separated.timedOut, false);
+});
+
+test("explicit environment variables reach the command", async (t) => {
+  const manager = createManager(t);
+
+  const result = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "console.log(process.env.DEVSPACE_TEST_ENV + ',' + process.env.NO_COLOR)"`,
+    environment: { DEVSPACE_TEST_ENV: "explicit-value", NO_COLOR: "0" },
+    yieldTimeMs: 2_000,
+  });
+
+  assert.match(result.stdout, /explicit-value,0/);
+});
+
+test("a command that outlives its timeout is terminated and reported as timed out", async (t) => {
+  const manager = createManager(t);
+
+  const timed = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "setInterval(() => {}, 1000)"`,
+    timeoutMs: 100,
+    yieldTimeMs: 5_000,
+  });
+
+  assert.equal(timed.running, false);
+  assert.equal(timed.timedOut, true);
+  assert.equal(timed.sessionId, undefined);
+});
+
+test("stop terminates a running session and returns its final output", async (t) => {
+  const manager = createManager(t);
+
+  const running = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "console.log('started'); setInterval(() => {}, 1000)"`,
+    yieldTimeMs: 500,
+  });
+
+  assert.equal(running.running, true);
+  assert.ok(running.sessionId);
+  await assert.rejects(manager.stop("workspace-b", running.sessionId), /does not belong to workspace/);
+
+  const stopped = await manager.stop("workspace-a", running.sessionId);
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.timedOut, false);
+  await assert.rejects(manager.stop("workspace-a", running.sessionId), /Unknown process session/);
+});
+
 test("a background session is only readable from its own workspace and reports completion", async (t) => {
   const manager = createManager(t);
 

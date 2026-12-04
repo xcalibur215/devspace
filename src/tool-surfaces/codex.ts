@@ -1,7 +1,9 @@
 import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
+import { assertCommandApproved } from "../command-policy.js";
 import {
+  MAX_PROCESS_TIMEOUT_MS,
   MAX_PROCESS_YIELD_MS,
   type ProcessSnapshot,
 } from "../process-sessions.js";
@@ -41,7 +43,9 @@ const CODEX_REGISTRATIONS: readonly CodexRegistration[] = [
 function processResult(snapshot: ProcessSnapshot): string {
   const status = snapshot.running
     ? `Process running with session ID ${snapshot.sessionId}.`
-    : snapshot.signal
+    : snapshot.timedOut
+      ? `Process timed out and was terminated${snapshot.signal ? ` by signal ${snapshot.signal}` : ""}.`
+      : snapshot.signal
       ? `Process exited after signal ${snapshot.signal}.`
       : `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
 
@@ -58,6 +62,9 @@ function processOutputSchema(): Parameters<typeof z.object>[0] {
     signal: z.string().optional(),
     wall_time_ms: z.number().nonnegative(),
     output_truncated: z.boolean(),
+    timed_out: z.boolean(),
+    stdout: z.string().describe("Standard output alone. PTY output is reported here because terminal streams are combined."),
+    stderr: z.string(),
   });
 }
 
@@ -75,6 +82,9 @@ function processToolResponse(snapshot: ProcessSnapshot) {
       signal: snapshot.signal,
       wall_time_ms: snapshot.wallTimeMs,
       output_truncated: snapshot.outputTruncated,
+      timed_out: snapshot.timedOut,
+      stdout: snapshot.stdout,
+      stderr: snapshot.stderr,
     },
   };
 }
@@ -198,6 +208,22 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .max(100_000)
           .optional()
           .describe("Approximate output token budget. Defaults to 10000."),
+        environment: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe("Environment variables to add or override for this command."),
+        timeout_ms: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_PROCESS_TIMEOUT_MS)
+          .optional()
+          .describe("Hard timeout in milliseconds. The command is terminated and reported as timed out."),
+        approval_context: z
+          .string()
+          .max(20_000)
+          .optional()
+          .describe("Required only for commands that DevSpace identifies as obviously destructive."),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
@@ -211,6 +237,9 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       working_directory,
       yield_time_ms,
       max_output_tokens,
+      environment,
+      timeout_ms,
+      approval_context,
     }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
@@ -229,6 +258,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
         },
         startedAt,
         async () => {
+          assertCommandApproved(cmd, approval_context);
           const workspace = await workspaces.getWorkspace(workspaceId);
 
           const cwd = await workspaces.resolveWorkingDirectory(
@@ -246,6 +276,8 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
             rows,
             yieldTimeMs,
             maxOutputTokens,
+            environment,
+            timeoutMs: timeout_ms,
           });
         },
         processLogFields,
@@ -346,12 +378,109 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       return processToolResponse(snapshot);
     },
   );
+
+  server.registerTool(
+    "read_process_output",
+    {
+      title: "Read process output",
+      description: "Read available output from a process returned by exec_command without writing input.",
+      inputSchema: {
+        workspace_id: z
+          .string()
+          .describe("Workspace identifier used to start the process."),
+        session_id: z
+          .number()
+          .int()
+          .positive()
+          .describe("Process session identifier returned by exec_command."),
+        yield_time_ms: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_PROCESS_YIELD_MS)
+          .optional()
+          .describe("Milliseconds to wait for output or completion when none is buffered. Defaults to 5000, maximum 12000."),
+        max_output_tokens: z
+          .number()
+          .int()
+          .positive()
+          .max(100_000)
+          .optional()
+          .describe("Approximate output token budget. Defaults to 10000."),
+      },
+      outputSchema: processOutputSchema(),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workspace_id, session_id, yield_time_ms, max_output_tokens }) => {
+      const startedAt = performance.now();
+      const workspaceId = workspace_id;
+
+      const snapshot = await runLoggedToolOperation(
+        config,
+        { tool: "read_process_output", workspaceId },
+        startedAt,
+        async () => {
+          await workspaces.getWorkspace(workspaceId);
+
+          return processSessions.write({
+            workspaceId,
+            sessionId: session_id,
+            yieldTimeMs: yield_time_ms,
+            maxOutputTokens: max_output_tokens,
+          });
+        },
+        processLogFields,
+      );
+
+      return processToolResponse(snapshot);
+    },
+  );
+
+  server.registerTool(
+    "stop_process",
+    {
+      title: "Stop process",
+      description: "Terminate a running process started by exec_command in this workspace, escalating to SIGKILL only if it does not exit promptly.",
+      inputSchema: {
+        workspace_id: z
+          .string()
+          .describe("Workspace identifier used to start the process."),
+        session_id: z
+          .number()
+          .int()
+          .positive()
+          .describe("Process session identifier returned by exec_command."),
+      },
+      outputSchema: processOutputSchema(),
+      annotations: SHELL_TOOL_ANNOTATIONS,
+    },
+    async ({ workspace_id, session_id }) => {
+      const startedAt = performance.now();
+      const workspaceId = workspace_id;
+
+      const snapshot = await runLoggedToolOperation(
+        config,
+        { tool: "stop_process", workspaceId },
+        startedAt,
+        async () => {
+          await workspaces.getWorkspace(workspaceId);
+
+          return processSessions.stop(workspaceId, session_id);
+        },
+        processLogFields,
+      );
+
+      return processToolResponse(snapshot);
+    },
+  );
 }
 
 export function processLogFields(result: ProcessSnapshot): Partial<ToolLogFields> {
-  const success = result.running || (!result.signal && result.exitCode === 0);
+  const success = result.running || (!result.timedOut && !result.signal && result.exitCode === 0);
 
-  const termination = result.signal
+  const termination = result.timedOut
+    ? "Process timed out."
+    : result.signal
     ? `Process terminated by signal ${result.signal}.`
     : `Process exited with code ${result.exitCode ?? "unknown"}.`;
 

@@ -1,4 +1,5 @@
 import * as z from "zod/v4";
+import { assertCommandApproved } from "../command-policy.js";
 import {
   editFileTool,
   runShellTool,
@@ -204,14 +205,20 @@ function registerShellTool(context: ToolRegistrationContext): void {
           .max(300)
           .optional()
           .describe("Timeout in seconds. Defaults to 30, max 300."),
+        approval_context: z
+          .string()
+          .max(20_000)
+          .optional()
+          .describe("Required only for commands that DevSpace identifies as obviously destructive."),
       },
       outputSchema: resultOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, working_directory, ...input }) => {
+    async ({ workspace_id, working_directory, approval_context, ...input }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workingDirectory = working_directory;
+      assertCommandApproved(input.command, approval_context);
       const workspace = await workspaces.getWorkspace(workspaceId);
 
       const cwd = await workspaces.resolveWorkingDirectory(
