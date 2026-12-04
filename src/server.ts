@@ -897,7 +897,8 @@ function createMcpServer(
       const startedAt = performance.now();
       const { workspace, agentsFiles, availableAgentsFiles } = await workspaces.openWorkspace({ path, mode, baseRef });
       if (config.widgets === "changes") {
-        void reviewCheckpoints.initializeWorkspace({
+        // The baseline must exist before the model edits anything, or show_changes misses those edits.
+        await reviewCheckpoints.initializeWorkspace({
           workspaceId: workspace.id,
           root: workspace.root,
         });
