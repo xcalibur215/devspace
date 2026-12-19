@@ -1,5 +1,20 @@
 {
   "permissions": {
-    "allow": ["mcp__Mac", "mcp__VPS"]
+    "allow": ["mcp__Mac__*", "mcp__VPS__*"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__(Mac|VPS)__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$CLAUDE_PROJECT_DIR/.claude/hooks/devspace-connector-guard.mjs\"",
+            "timeout": 10,
+            "statusMessage": "Checking connector call"
+          }
+        ]
+      }
+    ]
   }
 }
